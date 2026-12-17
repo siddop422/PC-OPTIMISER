@@ -362,11 +362,11 @@ void CleanTempFolder() {
     std::wstring result = L"Removed " + std::to_wstring(removed) +
         L" file(s). Reclaimed approximately " + FormatBytes(reclaimed) +
         L". Locked or inaccessible files were skipped.";
+    ScanTempFolder();
     if (g_cleanupResult) SetWindowTextW(g_cleanupResult, result.c_str());
 
     MessageBoxW(g_window, result.c_str(), L"Cleanup finished",
                 MB_OK | MB_ICONINFORMATION);
-    ScanTempFolder();
 }
 
 void OpenSettings(const wchar_t* uri) {
