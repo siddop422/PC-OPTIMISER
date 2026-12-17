@@ -744,7 +744,7 @@ bool SavePowerPlanBackup() {
     if (PowerGetActiveScheme(nullptr, &active) != ERROR_SUCCESS || !active) return false;
     wchar_t guidText[64]{};
     const int written = StringFromGUID2(*active, guidText, static_cast<int>(std::size(guidText)));
-    PowerFreeMemory(active);
+    LocalFree(active);
     if (written == 0) return false;
     if (!WritePrivateProfileStringW(L"Restore", L"PowerPlanGuid", guidText, path.c_str()))
         return false;
