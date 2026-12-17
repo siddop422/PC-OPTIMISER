@@ -1,0 +1,59 @@
+name: Build PC Optimiser
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build/Release/PCOptimiser.exe dist/PCOptimiser.exe
+          Copy-Item README.md dist/README.md
+          Compress-Archive -Path dist/PCOptimiser.exe,dist/README.md -DestinationPath PC-Optimiser-Windows-x64.zip -Force
+          $exe = (Get-Item dist/PCOptimiser.exe).Length
+          $zip = (Get-Item PC-Optimiser-Windows-x64.zip).Length
+          "EXE_SIZE_BYTES=$exe" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "ZIP_SIZE_BYTES=$zip" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($exe -ge 41943040 -or $zip -ge 41943040) {
+            throw "The executable or ZIP exceeded the 40 MB project limit."
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PC-Optimiser-Windows-x64
+          path: |
+            dist/PCOptimiser.exe
+            PC-Optimiser-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/PCOptimiser.exe
+            PC-Optimiser-Windows-x64.zip
+          generate_release_notes: true
