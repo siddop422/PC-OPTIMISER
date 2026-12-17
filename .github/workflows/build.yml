@@ -71,3 +71,16 @@ jobs:
             dist/PCOptimiser.exe
             PC-Optimiser-Windows-x64.zip
           generate_release_notes: true
+
+      - name: Publish PC Optimiser v0.3.0 release
+        if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release-v0.3.0]')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.3.0
+          target_commitish: ${{ github.sha }}
+          name: PC Optimiser v0.3.0
+          body_path: RELEASE-v0.3.0.md
+          files: |
+            dist/PCOptimiser.exe
+            PC-Optimiser-Windows-x64.zip
+          generate_release_notes: true
