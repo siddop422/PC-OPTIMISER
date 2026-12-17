@@ -3,6 +3,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <powrprof.h>
+#include <tlhelp32.h>
+#include <psapi.h>
 #include <filesystem>
 #include <vector>
 #include <string>
@@ -16,6 +18,7 @@
 
 #pragma comment(lib, "PowrProf.lib")
 #pragma comment(lib, "Shell32.lib")
+#pragma comment(lib, "Psapi.lib")
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::system_clock;
@@ -25,7 +28,9 @@ constexpr wchar_t kClassName[] = L"PCOptimiserMainWindow";
 constexpr int ID_NAV_DASH = 100;
 constexpr int ID_NAV_GAMING = 101;
 constexpr int ID_NAV_CLEANUP = 102;
-constexpr int ID_NAV_ADVANCED = 103;
+constexpr int ID_NAV_MONITOR = 103;
+constexpr int ID_NAV_STORAGE = 104;
+constexpr int ID_NAV_ADVANCED = 105;
 constexpr int ID_REDUCE_ANIMATIONS = 200;
 constexpr int ID_GAME_PROFILE = 201;
 constexpr int ID_SCAN = 204;
@@ -35,10 +40,16 @@ constexpr int ID_BALANCED = 207;
 constexpr int ID_RESTORE_ANIMATIONS = 208;
 constexpr int ID_POWER_SAVER = 209;
 constexpr int ID_EMPTY_RECYCLE = 210;
+constexpr int ID_MOUSE_ACCEL_OFF = 211;
+constexpr int ID_MOUSE_ACCEL_RESTORE = 212;
+constexpr int ID_REFRESH_MONITOR = 213;
+constexpr int ID_REFRESH_STORAGE = 214;
 constexpr UINT_PTR TIMER_STATS = 1;
+constexpr UINT_PTR TIMER_MONITOR = 2;
+constexpr UINT_PTR TIMER_STORAGE = 3;
 constexpr auto kFileAge = std::chrono::hours(24 * 7);
 
-enum class Page { Dashboard, Gaming, Cleanup, Advanced };
+enum class Page { Dashboard, Gaming, Cleanup, Monitor, Storage, Advanced };
 
 struct TempFile {
     fs::path path;
@@ -59,7 +70,7 @@ HFONT g_headingFont = nullptr;
 HFONT g_bodyFont = nullptr;
 HFONT g_smallFont = nullptr;
 HFONT g_valueFont = nullptr;
-std::array<std::vector<HWND>, 4> g_pageControls;
+std::array<std::vector<HWND>, 6> g_pageControls;
 std::vector<HWND> g_mutedLabels;
 
 HWND g_cpuValue = nullptr;
@@ -67,6 +78,12 @@ HWND g_memoryValue = nullptr;
 HWND g_diskValue = nullptr;
 HWND g_cleanupInfo = nullptr;
 HWND g_cleanupResult = nullptr;
+HWND g_processSummary = nullptr;
+std::array<HWND, 8> g_processRows{};
+HWND g_storageSummary = nullptr;
+std::array<HWND, 8> g_driveRows{};
+ULONGLONG g_lastProcessRefresh = 0;
+ULONGLONG g_lastDriveRefresh = 0;
 
 const GUID kBalancedPlan =
     {0x381b4222, 0xf694, 0x41f0, {0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e}};
@@ -78,6 +95,9 @@ const GUID kPowerSaverPlan =
 int PageIndex(Page page) {
     return static_cast<int>(page);
 }
+
+void UpdateProcessMonitor();
+void UpdateDriveOverview();
 
 HFONT MakeFont(int height, int weight = FW_NORMAL) {
     return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
@@ -110,10 +130,12 @@ HWND AddButton(Page page, int id, const wchar_t* text,
 
 void AddNavigationButtons() {
     const int x = 24;
-    const std::array<std::pair<int, const wchar_t*>, 4> items{{
+    const std::array<std::pair<int, const wchar_t*>, 6> items{{
         {ID_NAV_DASH, L"Overview"},
         {ID_NAV_GAMING, L"Gaming"},
         {ID_NAV_CLEANUP, L"Cleanup"},
+        {ID_NAV_MONITOR, L"Processes"},
+        {ID_NAV_STORAGE, L"Storage"},
         {ID_NAV_ADVANCED, L"Advanced"}
     }};
     int y = 142;
@@ -136,6 +158,8 @@ void ShowPage(Page page) {
             ShowWindow(control, visible ? SW_SHOW : SW_HIDE);
         }
     }
+    if (page == Page::Monitor) UpdateProcessMonitor();
+    if (page == Page::Storage) UpdateDriveOverview();
     InvalidateRect(g_window, nullptr, TRUE);
 }
 
@@ -204,6 +228,104 @@ void UpdateSystemStats() {
         }
     }
 }
+
+
+struct ProcessUsage {
+    std::wstring name;
+    DWORD pid = 0;
+    std::uint64_t workingSet = 0;
+};
+
+void UpdateProcessMonitor() {
+    std::vector<ProcessUsage> processes;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        if (g_processSummary) SetWindowTextW(g_processSummary, L"Windows could not create a process snapshot.");
+        return;
+    }
+
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                                         FALSE, entry.th32ProcessID);
+            if (process) {
+                PROCESS_MEMORY_COUNTERS counters{};
+                counters.cb = sizeof(counters);
+                if (GetProcessMemoryInfo(process, &counters, sizeof(counters))) {
+                    processes.push_back({entry.szExeFile, entry.th32ProcessID,
+                                         static_cast<std::uint64_t>(counters.WorkingSetSize)});
+                }
+                CloseHandle(process);
+            }
+            entry.dwSize = sizeof(entry);
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+
+    std::sort(processes.begin(), processes.end(),
+        [](const ProcessUsage& a, const ProcessUsage& b) {
+            return a.workingSet > b.workingSet;
+        });
+
+    if (g_processSummary) {
+        std::wstring summary = L"Processes found: " + std::to_wstring(processes.size()) +
+            L" readable entries  |  Refreshes every 5 seconds";
+        SetWindowTextW(g_processSummary, summary.c_str());
+    }
+
+    for (std::size_t i = 0; i < g_processRows.size(); ++i) {
+        if (!g_processRows[i]) continue;
+        std::wstring line;
+        if (i < processes.size()) {
+            line = std::to_wstring(i + 1) + L".  " + processes[i].name +
+                L"   (PID " + std::to_wstring(processes[i].pid) + L")   " +
+                FormatBytes(processes[i].workingSet);
+        } else if (processes.empty() && i == 0) {
+            line = L"No readable process information. Protected processes may be hidden.";
+        }
+        SetWindowTextW(g_processRows[i], line.c_str());
+    }
+    g_lastProcessRefresh = GetTickCount64();
+}
+
+void UpdateDriveOverview() {
+    DWORD mask = GetLogicalDrives();
+    std::size_t row = 0;
+    std::size_t found = 0;
+    for (int index = 0; index < 26 && row < g_driveRows.size(); ++index) {
+        if ((mask & (1u << index)) == 0) continue;
+
+        wchar_t root[] = {static_cast<wchar_t>(L'A' + index), L':', L'\\', L'\0'};
+        if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
+
+        ULARGE_INTEGER available{}, total{}, freeTotal{};
+        if (!GetDiskFreeSpaceExW(root, &available, &total, &freeTotal)) continue;
+
+        const auto used = total.QuadPart > freeTotal.QuadPart
+            ? total.QuadPart - freeTotal.QuadPart : 0;
+        std::wstring line = std::wstring(1, root[0]) + L":   " +
+            FormatBytes(used) + L" used   |   " +
+            FormatBytes(available.QuadPart) + L" available   |   " +
+            FormatBytes(total.QuadPart) + L" total";
+        if (g_driveRows[row]) SetWindowTextW(g_driveRows[row], line.c_str());
+        ++row;
+        ++found;
+    }
+
+    for (; row < g_driveRows.size(); ++row) {
+        if (g_driveRows[row]) SetWindowTextW(g_driveRows[row], L"");
+    }
+
+    if (g_storageSummary) {
+        std::wstring summary = L"Fixed local drives detected: " + std::to_wstring(found) +
+            L"  |  Refreshes every 10 seconds";
+        SetWindowTextW(g_storageSummary, summary.c_str());
+    }
+    g_lastDriveRefresh = GetTickCount64();
+}
+
 
 bool GetTempRoot(fs::path& root) {
     wchar_t buffer[MAX_PATH + 2]{};
@@ -458,6 +580,106 @@ void EmptyRecycleBin() {
     }
 }
 
+
+std::wstring MouseBackupPath() {
+    std::vector<wchar_t> buffer(32768);
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer.data(),
+                                                  static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) return {};
+    fs::path folder = fs::path(buffer.data()) / L"PCOptimiser";
+    std::error_code error;
+    fs::create_directories(folder, error);
+    if (error) return {};
+    return (folder / L"mouse-settings.ini").wstring();
+}
+
+bool LoadMouseBackup(int values[3], std::wstring& path) {
+    path = MouseBackupPath();
+    if (path.empty()) return false;
+    if (GetPrivateProfileIntW(L"Mouse", L"BackupValid", 0, path.c_str()) != 1) return false;
+    values[0] = GetPrivateProfileIntW(L"Mouse", L"Original0", -1, path.c_str());
+    values[1] = GetPrivateProfileIntW(L"Mouse", L"Original1", -1, path.c_str());
+    values[2] = GetPrivateProfileIntW(L"Mouse", L"Original2", -1, path.c_str());
+    return values[0] >= 0 && values[0] <= 100 &&
+           values[1] >= 0 && values[1] <= 100 &&
+           values[2] >= 0 && values[2] <= 2;
+}
+
+bool SaveMouseBackup(const int values[3], const std::wstring& path) {
+    for (int i = 0; i < 3; ++i) {
+        const std::wstring key = L"Original" + std::to_wstring(i);
+        const std::wstring value = std::to_wstring(values[i]);
+        if (!WritePrivateProfileStringW(L"Mouse", key.c_str(), value.c_str(), path.c_str()))
+            return false;
+    }
+    return WritePrivateProfileStringW(L"Mouse", L"BackupValid", L"1", path.c_str()) != FALSE;
+}
+
+void DisableMouseAcceleration() {
+    if (!ConfirmChange(L"Experimental mouse setting",
+        L"This disables Windows mouse pointer acceleration (Enhance pointer precision) for your user account.\\n\\n"
+        L"Mouse movement may feel different, and aim sensitivity may change. This does not change mouse DPI.\\n"
+        L"PC Optimiser saves your current Windows pointer settings so you can restore them.\\n\\nApply this setting?")) return;
+
+    int current[3]{};
+    if (!SystemParametersInfoW(SPI_GETMOUSE, 0, current, 0)) {
+        MessageBoxW(g_window, L"Windows did not return the current mouse settings.",
+                    L"Mouse settings unchanged", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    std::wstring path = MouseBackupPath();
+    if (path.empty()) {
+        MessageBoxW(g_window, L"Could not create a local backup file. No mouse changes were made.",
+                    L"Backup unavailable", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    int existing[3]{};
+    std::wstring existingPath;
+    if (!LoadMouseBackup(existing, existingPath)) {
+        if (current[2] != 0 && !SaveMouseBackup(current, path)) {
+            MessageBoxW(g_window, L"Could not save your original pointer settings. No changes were made.",
+                        L"Backup failed", MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+
+    int disabled[3] = {0, 0, 0};
+    if (SystemParametersInfoW(SPI_SETMOUSE, 0, disabled,
+                              SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)) {
+        MessageBoxW(g_window, L"Mouse acceleration is now disabled. Use Restore original mouse settings to revert.",
+                    L"Mouse setting applied", MB_OK | MB_ICONINFORMATION);
+    } else {
+        MessageBoxW(g_window, L"Windows could not change the mouse acceleration setting.",
+                    L"Mouse setting unchanged", MB_OK | MB_ICONWARNING);
+    }
+}
+
+void RestoreMouseSettings() {
+    if (!ConfirmChange(L"Restore mouse settings",
+        L"This restores the pointer thresholds and acceleration values PC Optimiser saved before disabling acceleration.\\n\\nContinue?")) return;
+
+    int original[3]{};
+    std::wstring path;
+    if (!LoadMouseBackup(original, path)) {
+        MessageBoxW(g_window, L"No saved mouse settings were found. Disable acceleration first to create a restore point.",
+                    L"No backup found", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    if (SystemParametersInfoW(SPI_SETMOUSE, 0, original,
+                              SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)) {
+        WritePrivateProfileStringW(L"Mouse", L"BackupValid", nullptr, path.c_str());
+        MessageBoxW(g_window, L"Your saved mouse pointer settings have been restored.",
+                    L"Mouse settings restored", MB_OK | MB_ICONINFORMATION);
+    } else {
+        MessageBoxW(g_window, L"Windows could not restore the saved pointer settings.",
+                    L"Restore failed", MB_OK | MB_ICONWARNING);
+    }
+}
+
+
 void SetPowerPlan(const GUID& plan, const wchar_t* name) {
     const DWORD result = PowerSetActiveScheme(nullptr, &plan);
     if (result == ERROR_SUCCESS) {
@@ -526,6 +748,35 @@ void CreateInterface() {
         L"Recycle Bin emptying is permanent and has a separate warning. TEMP cleanup skips locked files.",
         250, 535, 680, 42, g_smallFont, true);
 
+    // Processes
+    AddLabel(Page::Monitor, L"Process monitor", 250, 96, 600, 42, g_titleFont);
+    AddLabel(Page::Monitor,
+        L"Read-only view of the largest readable process memory footprints. PC Optimiser never closes processes.",
+        250, 139, 680, 44, g_smallFont, true);
+    g_processSummary = AddLabel(Page::Monitor, L"Collecting process information...",
+        250, 195, 680, 30, g_bodyFont, true);
+    for (std::size_t i = 0; i < g_processRows.size(); ++i) {
+        g_processRows[i] = AddLabel(Page::Monitor, L"", 260, 238 + static_cast<int>(i) * 38,
+                                    670, 32, g_bodyFont);
+    }
+    AddButton(Page::Monitor, ID_REFRESH_MONITOR, L"Refresh process list", 250, 560, 230, 46);
+    AddLabel(Page::Monitor,
+        L"Some protected or elevated processes cannot be inspected without permissions and are skipped.",
+        250, 620, 680, 38, g_smallFont, true);
+
+    // Storage
+    AddLabel(Page::Storage, L"Storage overview", 250, 96, 600, 42, g_titleFont);
+    AddLabel(Page::Storage,
+        L"Read-only storage information for fixed local drives. No files are changed on this page.",
+        250, 139, 680, 42, g_smallFont, true);
+    g_storageSummary = AddLabel(Page::Storage, L"Detecting drives...",
+        250, 195, 680, 30, g_bodyFont, true);
+    for (std::size_t i = 0; i < g_driveRows.size(); ++i) {
+        g_driveRows[i] = AddLabel(Page::Storage, L"", 260, 238 + static_cast<int>(i) * 42,
+                                  670, 34, g_bodyFont);
+    }
+    AddButton(Page::Storage, ID_REFRESH_STORAGE, L"Refresh drive information", 250, 585, 260, 46);
+
     // Advanced
     AddLabel(Page::Advanced, L"Advanced", 250, 96, 600, 42, g_titleFont);
     AddLabel(Page::Advanced, L"Power plan controls", 250, 169, 400, 34, g_headingFont);
@@ -539,7 +790,13 @@ void CreateInterface() {
     AddLabel(Page::Advanced,
         L"These controls use built-in Windows power plans. No registry values, services, "
         L"network settings, startup entries or security settings are modified.",
-        250, 464, 680, 64, g_smallFont, true);
+        250, 432, 680, 42, g_smallFont, true);
+    AddLabel(Page::Advanced, L"Experimental: mouse acceleration", 250, 492, 520, 28, g_headingFont);
+    AddLabel(Page::Advanced,
+        L"Changes pointer feel. Original pointer thresholds are backed up in your LocalAppData folder before applying.",
+        250, 524, 680, 38, g_smallFont, true);
+    AddButton(Page::Advanced, ID_MOUSE_ACCEL_OFF, L"Disable acceleration", 250, 573, 220, 46);
+    AddButton(Page::Advanced, ID_MOUSE_ACCEL_RESTORE, L"Restore saved mouse settings", 490, 573, 270, 46);
 }
 
 void DrawOwnerButton(const DRAWITEMSTRUCT* item) {
@@ -551,6 +808,8 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* item) {
         (id == ID_NAV_DASH && g_page == Page::Dashboard) ||
         (id == ID_NAV_GAMING && g_page == Page::Gaming) ||
         (id == ID_NAV_CLEANUP && g_page == Page::Cleanup) ||
+        (id == ID_NAV_MONITOR && g_page == Page::Monitor) ||
+        (id == ID_NAV_STORAGE && g_page == Page::Storage) ||
         (id == ID_NAV_ADVANCED && g_page == Page::Advanced);
     const bool primary = id == ID_CLEAN || id == ID_SCAN ||
                          id == ID_HIGH_PERFORMANCE || id == ID_GAME_PROFILE ||
@@ -604,7 +863,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         CreateInterface();
         ShowPage(Page::Dashboard);
         SetTimer(window, TIMER_STATS, 1000, nullptr);
+        SetTimer(window, TIMER_MONITOR, 5000, nullptr);
+        SetTimer(window, TIMER_STORAGE, 10000, nullptr);
         UpdateSystemStats();
+        UpdateProcessMonitor();
+        UpdateDriveOverview();
         return 0;
 
     case WM_GETMINMAXINFO: {
@@ -687,6 +950,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 
     case WM_TIMER:
         if (wParam == TIMER_STATS) UpdateSystemStats();
+        else if (wParam == TIMER_MONITOR) UpdateProcessMonitor();
+        else if (wParam == TIMER_STORAGE) UpdateDriveOverview();
         return 0;
 
     case WM_COMMAND: {
@@ -695,6 +960,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case ID_NAV_DASH: ShowPage(Page::Dashboard); break;
         case ID_NAV_GAMING: ShowPage(Page::Gaming); break;
         case ID_NAV_CLEANUP: ShowPage(Page::Cleanup); break;
+        case ID_NAV_MONITOR: ShowPage(Page::Monitor); break;
+        case ID_NAV_STORAGE: ShowPage(Page::Storage); break;
         case ID_NAV_ADVANCED: ShowPage(Page::Advanced); break;
         case ID_REDUCE_ANIMATIONS:
             ApplyAnimations(false);
@@ -734,12 +1001,26 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 SetPowerPlan(kPowerSaverPlan, L"Power Saver");
             }
             break;
+        case ID_MOUSE_ACCEL_OFF:
+            DisableMouseAcceleration();
+            break;
+        case ID_MOUSE_ACCEL_RESTORE:
+            RestoreMouseSettings();
+            break;
+        case ID_REFRESH_MONITOR:
+            UpdateProcessMonitor();
+            break;
+        case ID_REFRESH_STORAGE:
+            UpdateDriveOverview();
+            break;
         }
         return 0;
     }
 
     case WM_DESTROY:
         KillTimer(window, TIMER_STATS);
+        KillTimer(window, TIMER_MONITOR);
+        KillTimer(window, TIMER_STORAGE);
         for (HFONT font : {g_titleFont, g_headingFont, g_bodyFont, g_smallFont, g_valueFont})
             if (font) DeleteObject(font);
         if (g_backgroundBrush) DeleteObject(g_backgroundBrush);
