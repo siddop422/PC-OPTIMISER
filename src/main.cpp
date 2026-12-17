@@ -507,7 +507,7 @@ void CreateInterface() {
     AddButton(Page::Gaming, ID_RESTORE_ANIMATIONS, L"Restore animations", 490, 454, 220, 48);
     AddLabel(Page::Gaming,
         L"Note: UI animation changes mainly affect desktop responsiveness, not 3D rendering FPS.",
-n        250, 525, 680, 42, g_smallFont, true);
+        250, 525, 680, 42, g_smallFont, true);
 
     // Cleanup
     AddLabel(Page::Cleanup, L"Safe cleanup", 250, 96, 600, 42, g_titleFont);
