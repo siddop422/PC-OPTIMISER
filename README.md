@@ -2,32 +2,39 @@
 
 A small, native Windows utility focused on safe, transparent maintenance and gaming settings.
 
-**Status:** initial development build (0.1.0).  
+**Status:** v0.2.0.  
 **Target:** Windows 10 and Windows 11, x64.  
 **Dependencies:** Windows APIs only; no bundled runtime, browser engine, telemetry, or network access.
 
 ## Features
 
 - Live CPU activity, memory use, and C: drive free-space readings.
-- Opens the supported Windows pages for Startup Apps, Game Mode, Graphics preferences, and power settings.
-- Scans the current Windows user's TEMP folder and offers to delete only regular files older than 7 days.
-- Rechecks file type, age, and path before deletion. Symbolic links, folders, newer files, locked files, and inaccessible files are skipped.
-- Optional High Performance and Balanced Windows power-plan controls in the **Advanced** page. High Performance requires an explicit warning acknowledgement.
+- **Apply Gaming Profile:** switches to the built-in High Performance power plan (when available) and reduces selected Windows UI animations.
+- Reduce or restore Windows UI animations directly inside the app using the documented SystemParametersInfo API.
+- Select High Performance, Balanced, or Power Saver power plans directly inside the app.
+- Scan the current Windows user's TEMP folder and offer to delete only regular files older than 7 days.
+- Empty the Recycle Bin directly from the app after a separate permanent-deletion warning.
+- Every system change asks for confirmation first. Cancel leaves the setting unchanged.
+- Power-plan operations report an error if a plan is unavailable on the device.
 
 ## Safety boundaries
 
 PC Optimiser does **not**:
-- edit the registry;
+- edit the registry directly;
 - change network adapters, DNS, TCP/IP, firewall, or network settings;
 - disable Windows services, Defender, Windows Update, or scheduled tasks;
-- kill processes or force-close applications;
+- kill processes, force-close applications, or remove preinstalled applications;
 - change the page file, boot configuration, timer resolution, CPU core parking, or GPU driver settings;
 - delete browser profiles, Downloads, personal documents, or Windows system files;
-- claim or guarantee a specific FPS increase.
+- promise or guarantee a specific FPS increase.
 
-The cleanup feature is deliberately limited to the current user's TEMP directory. It requires confirmation before deleting anything. Some files may be in use and will be left alone.
+The TEMP cleanup feature is limited to the current user's TEMP directory. It considers regular files older than 7 days, rechecks their type and age before deletion, and skips symbolic links, folders, newer files, locked files, and inaccessible files. Cleanup requires confirmation.
 
-The power-plan controls are marked **Advanced** because performance plans can increase heat, fan noise, and battery drain. The app does not create a new plan; it asks Windows to activate the built-in plan and reports an error if it is unavailable.
+**Recycle Bin emptying is destructive:** it permanently deletes all items in the Recycle Bin on all drives. The app shows a separate warning before doing this.
+
+The animation controls change Windows user-interface effects and animations. They do not change 3D rendering, game graphics settings, or GPU drivers; FPS improvements are not guaranteed. The restore button enables those UI effects again.
+
+Power-plan controls use Windows' built-in Balanced, Power Saver, and High Performance plans. High Performance can increase heat, fan noise, and battery drain; Power Saver can reduce performance. These options are visibly identified and require confirmation.
 
 ## Build from source
 
@@ -44,14 +51,14 @@ The application is a native Win32 executable and does not require administrator 
 
 ## Size target
 
-The project has no third-party runtime or asset dependencies. Release builds are expected to be comfortably below 40 MB. The release workflow packages the executable and this README into a ZIP; the actual artifact size is reported by GitHub Actions.
+The project has no third-party runtime or asset dependencies. The release workflow builds a portable executable and ZIP, then enforces the 40 MB size limit for both.
 
 ## Notes
 
-- This tool reports current system readings; it is not a synthetic benchmark.
-- Game Mode and per-game GPU preferences are managed by Windows. Their availability depends on the Windows version and hardware.
-- The High Performance power plan may not exist on every PC.
-- Review the confirmation dialog before cleanup. Deletion from TEMP cannot be undone.
+- Live system readings are informational, not synthetic benchmark scores.
+- Power-plan availability depends on the PC and Windows configuration.
+- Changes are applied only after an explicit confirmation dialog.
+- Some changes take effect immediately; Windows may manage the resulting visual behaviour.
 
 ## License
 
