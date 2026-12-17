@@ -15,7 +15,10 @@
 #include <cstdint>
 #include <cwchar>
 #include <system_error>
+#include <objbase.h>
 
+#pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "Ole32.lib")
 #pragma comment(lib, "PowrProf.lib")
 #pragma comment(lib, "Shell32.lib")
 #pragma comment(lib, "Psapi.lib")
@@ -31,6 +34,8 @@ constexpr int ID_NAV_CLEANUP = 102;
 constexpr int ID_NAV_MONITOR = 103;
 constexpr int ID_NAV_STORAGE = 104;
 constexpr int ID_NAV_ADVANCED = 105;
+constexpr int ID_NAV_STARTUP = 106;
+constexpr int ID_NAV_RESTORE = 107;
 constexpr int ID_REDUCE_ANIMATIONS = 200;
 constexpr int ID_GAME_PROFILE = 201;
 constexpr int ID_SCAN = 204;
@@ -44,12 +49,15 @@ constexpr int ID_MOUSE_ACCEL_OFF = 211;
 constexpr int ID_MOUSE_ACCEL_RESTORE = 212;
 constexpr int ID_REFRESH_MONITOR = 213;
 constexpr int ID_REFRESH_STORAGE = 214;
+constexpr int ID_REFRESH_STARTUP = 215;
+constexpr int ID_RESTORE_POWER = 216;
+constexpr int ID_RESTORE_ORIGINAL_EFFECTS = 217;
 constexpr UINT_PTR TIMER_STATS = 1;
 constexpr UINT_PTR TIMER_MONITOR = 2;
 constexpr UINT_PTR TIMER_STORAGE = 3;
 constexpr auto kFileAge = std::chrono::hours(24 * 7);
 
-enum class Page { Dashboard, Gaming, Cleanup, Monitor, Storage, Advanced };
+enum class Page { Dashboard, Gaming, Cleanup, Monitor, Storage, Advanced, Startup, Restore };
 
 struct TempFile {
     fs::path path;
@@ -70,20 +78,31 @@ HFONT g_headingFont = nullptr;
 HFONT g_bodyFont = nullptr;
 HFONT g_smallFont = nullptr;
 HFONT g_valueFont = nullptr;
-std::array<std::vector<HWND>, 6> g_pageControls;
+std::array<std::vector<HWND>, 8> g_pageControls;
 std::vector<HWND> g_mutedLabels;
 
 HWND g_cpuValue = nullptr;
 HWND g_memoryValue = nullptr;
 HWND g_diskValue = nullptr;
+HWND g_systemInfo = nullptr;
 HWND g_cleanupInfo = nullptr;
 HWND g_cleanupResult = nullptr;
 HWND g_processSummary = nullptr;
 std::array<HWND, 8> g_processRows{};
 HWND g_storageSummary = nullptr;
 std::array<HWND, 8> g_driveRows{};
+HWND g_startupSummary = nullptr;
+std::array<HWND, 8> g_startupRows{};
+HWND g_restoreSummary = nullptr;
 ULONGLONG g_lastProcessRefresh = 0;
 ULONGLONG g_lastDriveRefresh = 0;
+ULONGLONG g_lastDashboardDetailRefresh = 0;
+std::array<int, 60> g_cpuSamples{};
+std::array<int, 60> g_memorySamples{};
+std::size_t g_sampleCount = 0;
+std::size_t g_sampleIndex = 0;
+int g_cpuCurrent = 0;
+int g_memoryCurrent = 0;
 
 const GUID kBalancedPlan =
     {0x381b4222, 0xf694, 0x41f0, {0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e}};
@@ -98,6 +117,9 @@ int PageIndex(Page page) {
 
 void UpdateProcessMonitor();
 void UpdateDriveOverview();
+void UpdateStartupOverview();
+void UpdateRestoreCenterSummary();
+DWORD ActivatePowerPlan(const GUID& plan);
 
 HFONT MakeFont(int height, int weight = FW_NORMAL) {
     return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
@@ -130,13 +152,15 @@ HWND AddButton(Page page, int id, const wchar_t* text,
 
 void AddNavigationButtons() {
     const int x = 24;
-    const std::array<std::pair<int, const wchar_t*>, 6> items{{
+    const std::array<std::pair<int, const wchar_t*>, 8> items{{
         {ID_NAV_DASH, L"Overview"},
         {ID_NAV_GAMING, L"Gaming"},
         {ID_NAV_CLEANUP, L"Cleanup"},
         {ID_NAV_MONITOR, L"Processes"},
         {ID_NAV_STORAGE, L"Storage"},
-        {ID_NAV_ADVANCED, L"Advanced"}
+        {ID_NAV_ADVANCED, L"Advanced"},
+        {ID_NAV_STARTUP, L"Startup"},
+        {ID_NAV_RESTORE, L"Restore Center"}
     }};
     int y = 142;
     for (const auto& item : items) {
@@ -160,6 +184,8 @@ void ShowPage(Page page) {
     }
     if (page == Page::Monitor) UpdateProcessMonitor();
     if (page == Page::Storage) UpdateDriveOverview();
+    if (page == Page::Startup) UpdateStartupOverview();
+    if (page == Page::Restore) UpdateRestoreCenterSummary();
     InvalidateRect(g_window, nullptr, TRUE);
 }
 
@@ -183,6 +209,74 @@ std::uint64_t FileTimeValue(const FILETIME& value) {
     return number.QuadPart;
 }
 
+std::wstring DashboardSystemDetails() {
+    std::wstring cpuName = L"CPU information unavailable";
+    wchar_t cpuBuffer[256]{};
+    DWORD cpuBytes = sizeof(cpuBuffer);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+        L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, cpuBuffer, &cpuBytes) == ERROR_SUCCESS) {
+        cpuName = cpuBuffer;
+    }
+
+    wchar_t build[32]{};
+    DWORD buildBytes = sizeof(build);
+    wchar_t version[32]{};
+    DWORD versionBytes = sizeof(version);
+    RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+        L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, build, &buildBytes);
+    RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+        L"DisplayVersion", RRF_RT_REG_SZ, nullptr, version, &versionBytes);
+
+    SYSTEM_INFO systemInfo{};
+    GetNativeSystemInfo(&systemInfo);
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    std::wstring memoryText = L"RAM details unavailable";
+    if (GlobalMemoryStatusEx(&memory)) {
+        memoryText = L"RAM: " + FormatBytes(memory.ullAvailPhys) +
+            L" available / " + FormatBytes(memory.ullTotalPhys) + L" total";
+    }
+
+    const ULONGLONG uptimeMinutes = GetTickCount64() / 60000ULL;
+    const ULONGLONG days = uptimeMinutes / (24ULL * 60ULL);
+    const ULONGLONG hours = (uptimeMinutes / 60ULL) % 24ULL;
+    const ULONGLONG minutes = uptimeMinutes % 60ULL;
+    std::wstring uptime = L"Uptime: ";
+    if (days) uptime += std::to_wstring(days) + L"d ";
+    uptime += std::to_wstring(hours) + L"h " + std::to_wstring(minutes) + L"m";
+
+    std::wstring powerName = L"Unknown power plan";
+    GUID* activePlan = nullptr;
+    if (PowerGetActiveScheme(nullptr, &activePlan) == ERROR_SUCCESS && activePlan) {
+        if (IsEqualGUID(*activePlan, kBalancedPlan)) powerName = L"Balanced";
+        else if (IsEqualGUID(*activePlan, kHighPerformancePlan)) powerName = L"High Performance";
+        else if (IsEqualGUID(*activePlan, kPowerSaverPlan)) powerName = L"Power Saver";
+        else powerName = L"Custom";
+        LocalFree(activePlan);
+    }
+
+    std::wstring batteryText = L"Battery: not detected";
+    SYSTEM_POWER_STATUS powerStatus{};
+    if (GetSystemPowerStatus(&powerStatus)) {
+        if (powerStatus.ACLineStatus == 1) batteryText = L"Power: plugged in";
+        else if (powerStatus.BatteryFlag != 128 && powerStatus.BatteryLifePercent != 255)
+            batteryText = L"Battery: " + std::to_wstring(powerStatus.BatteryLifePercent) + L"%";
+        else if (powerStatus.BatteryFlag != 128) batteryText = L"Battery: status unavailable";
+    }
+
+    std::wstring windowsText = L"Windows build ";
+    windowsText += build[0] ? build : L"unknown";
+    if (version[0]) windowsText += L" (" + std::wstring(version) + L")";
+
+    return cpuName + L"  |  " +
+        std::to_wstring(systemInfo.dwNumberOfProcessors) + L" logical processors\n" +
+        windowsText + L"  |  " + uptime + L"\n" +
+        memoryText + L"  |  " + batteryText + L"  |  Power plan: " + powerName;
+}
+
 void UpdateSystemStats() {
     static std::uint64_t previousIdle = 0;
     static std::uint64_t previousKernel = 0;
@@ -200,8 +294,9 @@ void UpdateSystemStats() {
             if (totalDelta > 0) {
                 const auto usage = 100.0 * static_cast<double>(totalDelta - idleDelta) /
                                    static_cast<double>(totalDelta);
+                g_cpuCurrent = std::clamp(static_cast<int>(usage + 0.5), 0, 100);
                 wchar_t value[32]{};
-                swprintf_s(value, L"%.0f%%", usage);
+                swprintf_s(value, L"%d%%", g_cpuCurrent);
                 if (g_cpuValue) SetWindowTextW(g_cpuValue, value);
             }
         }
@@ -212,10 +307,13 @@ void UpdateSystemStats() {
 
     MEMORYSTATUSEX memory{};
     memory.dwLength = sizeof(memory);
-    if (GlobalMemoryStatusEx(&memory) && g_memoryValue) {
-        wchar_t value[96]{};
-        swprintf_s(value, L"%lu%% used", memory.dwMemoryLoad);
-        SetWindowTextW(g_memoryValue, value);
+    if (GlobalMemoryStatusEx(&memory)) {
+        g_memoryCurrent = static_cast<int>(memory.dwMemoryLoad);
+        if (g_memoryValue) {
+            wchar_t value[96]{};
+            swprintf_s(value, L"%lu%% used", memory.dwMemoryLoad);
+            SetWindowTextW(g_memoryValue, value);
+        }
     }
 
     if (g_diskValue) {
@@ -227,8 +325,22 @@ void UpdateSystemStats() {
             SetWindowTextW(g_diskValue, L"Unavailable");
         }
     }
-}
 
+    g_cpuSamples[g_sampleIndex] = g_cpuCurrent;
+    g_memorySamples[g_sampleIndex] = g_memoryCurrent;
+    g_sampleIndex = (g_sampleIndex + 1) % g_cpuSamples.size();
+    g_sampleCount = (std::min)(g_sampleCount + 1, g_cpuSamples.size());
+
+    if (g_page == Page::Dashboard &&
+        GetTickCount64() - g_lastDashboardDetailRefresh >= 10000) {
+        if (g_systemInfo) {
+            const std::wstring details = DashboardSystemDetails();
+            SetWindowTextW(g_systemInfo, details.c_str());
+        }
+        g_lastDashboardDetailRefresh = GetTickCount64();
+    }
+    if (g_page == Page::Dashboard) InvalidateRect(g_window, nullptr, FALSE);
+}
 
 struct ProcessUsage {
     std::wstring name;
@@ -326,6 +438,116 @@ void UpdateDriveOverview() {
     g_lastDriveRefresh = GetTickCount64();
 }
 
+
+struct StartupEntry {
+    std::wstring name;
+    std::wstring source;
+    std::wstring command;
+};
+
+void ReadStartupRegistryKey(HKEY root, const wchar_t* subkey,
+                            const wchar_t* source, std::vector<StartupEntry>& entries) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return;
+
+    DWORD valueCount = 0;
+    DWORD maxName = 0;
+    DWORD maxDataBytes = 0;
+    if (RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        &valueCount, &maxName, &maxDataBytes, nullptr, nullptr) != ERROR_SUCCESS) {
+        RegCloseKey(key);
+        return;
+    }
+
+    std::vector<wchar_t> name(static_cast<std::size_t>(maxName) + 2);
+    std::vector<wchar_t> data(static_cast<std::size_t>(maxDataBytes / sizeof(wchar_t)) + 2);
+    for (DWORD index = 0; index < valueCount; ++index) {
+        DWORD nameLength = static_cast<DWORD>(name.size() - 1);
+        DWORD dataBytes = static_cast<DWORD>(data.size() * sizeof(wchar_t));
+        DWORD type = 0;
+        const LSTATUS result = RegEnumValueW(key, index, name.data(), &nameLength,
+            nullptr, &type, reinterpret_cast<LPBYTE>(data.data()), &dataBytes);
+        if (result != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+            dataBytes < sizeof(wchar_t)) continue;
+
+        const std::size_t chars = (std::min)(static_cast<std::size_t>(dataBytes / sizeof(wchar_t)),
+                                             data.size() - 1);
+        data[chars] = L'\0';
+        std::wstring command(data.data());
+        if (type == REG_EXPAND_SZ && !command.empty()) {
+            const DWORD needed = ExpandEnvironmentStringsW(command.c_str(), nullptr, 0);
+            if (needed > 0 && needed < 32768) {
+                std::vector<wchar_t> expanded(needed);
+                if (ExpandEnvironmentStringsW(command.c_str(), expanded.data(), needed) > 0)
+                    command = expanded.data();
+            }
+        }
+        if (nameLength > 0 && !command.empty())
+            entries.push_back({std::wstring(name.data(), nameLength), source, command});
+    }
+    RegCloseKey(key);
+}
+
+void ReadStartupFolder(REFKNOWNFOLDERID folderId, const wchar_t* source,
+                       std::vector<StartupEntry>& entries) {
+    PWSTR rawPath = nullptr;
+    if (FAILED(SHGetKnownFolderPath(folderId, KF_FLAG_DEFAULT, nullptr, &rawPath)) || !rawPath)
+        return;
+
+    const fs::path folder(rawPath);
+    CoTaskMemFree(rawPath);
+    std::error_code error;
+    fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, error);
+    const fs::directory_iterator end;
+    for (; !error && it != end; it.increment(error)) {
+        std::error_code itemError;
+        if (!it->is_regular_file(itemError) || itemError) continue;
+        const std::wstring extension = it->path().extension().wstring();
+        if (_wcsicmp(extension.c_str(), L".lnk") != 0 &&
+            _wcsicmp(extension.c_str(), L".url") != 0 &&
+            _wcsicmp(extension.c_str(), L".exe") != 0 &&
+            _wcsicmp(extension.c_str(), L".bat") != 0 &&
+            _wcsicmp(extension.c_str(), L".cmd") != 0) continue;
+        entries.push_back({it->path().stem().wstring(), source, it->path().wstring()});
+    }
+}
+
+void UpdateStartupOverview() {
+    std::vector<StartupEntry> entries;
+    ReadStartupRegistryKey(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"Current user · Run", entries);
+    ReadStartupRegistryKey(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", L"Current user · RunOnce", entries);
+    ReadStartupRegistryKey(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", L"All users · Run", entries);
+    ReadStartupRegistryKey(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", L"All users · RunOnce", entries);
+    ReadStartupFolder(FOLDERID_Startup, L"Current user · Startup folder", entries);
+    ReadStartupFolder(FOLDERID_CommonStartup, L"All users · Startup folder", entries);
+
+    std::sort(entries.begin(), entries.end(), [](const StartupEntry& a, const StartupEntry& b) {
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+
+    if (g_startupSummary) {
+        std::wstring summary = L"Found " + std::to_wstring(entries.size()) +
+            L" startup entries in common Windows locations. This page is read-only.";
+        SetWindowTextW(g_startupSummary, summary.c_str());
+    }
+
+    for (std::size_t i = 0; i < g_startupRows.size(); ++i) {
+        if (!g_startupRows[i]) continue;
+        std::wstring line;
+        if (i < entries.size()) {
+            std::wstring command = entries[i].command;
+            if (command.size() > 92) command = command.substr(0, 89) + L"...";
+            line = entries[i].name + L"  |  " + entries[i].source + L"  |  " + command;
+        } else if (entries.empty() && i == 0) {
+            line = L"No entries were found in the inspected locations.";
+        }
+        SetWindowTextW(g_startupRows[i], line.c_str());
+    }
+}
 
 bool GetTempRoot(fs::path& root) {
     wchar_t buffer[MAX_PATH + 2]{};
@@ -500,7 +722,105 @@ bool ConfirmChange(const wchar_t* title, const wchar_t* message) {
         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
 
+std::wstring SettingsBackupPath() {
+    std::vector<wchar_t> buffer(32768);
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer.data(),
+                                                   static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) return {};
+    const fs::path folder = fs::path(buffer.data()) / L"PCOptimiser";
+    std::error_code error;
+    fs::create_directories(folder, error);
+    if (error) return {};
+    return (folder / L"settings.ini").wstring();
+}
+
+bool SavePowerPlanBackup() {
+    const std::wstring path = SettingsBackupPath();
+    if (path.empty()) return false;
+    if (GetPrivateProfileIntW(L"Restore", L"PowerPlanValid", 0, path.c_str()) == 1)
+        return true;
+
+    GUID* active = nullptr;
+    if (PowerGetActiveScheme(nullptr, &active) != ERROR_SUCCESS || !active) return false;
+    wchar_t guidText[64]{};
+    const int written = StringFromGUID2(*active, guidText, static_cast<int>(std::size(guidText)));
+    PowerFreeMemory(active);
+    if (written == 0) return false;
+    if (!WritePrivateProfileStringW(L"Restore", L"PowerPlanGuid", guidText, path.c_str()))
+        return false;
+    return WritePrivateProfileStringW(L"Restore", L"PowerPlanValid", L"1", path.c_str()) != FALSE;
+}
+
+bool SaveAnimationBackup() {
+    const std::wstring path = SettingsBackupPath();
+    if (path.empty()) return false;
+    if (GetPrivateProfileIntW(L"Restore", L"AnimationsValid", 0, path.c_str()) == 1)
+        return true;
+
+    const std::array<UINT, 5> getActions{{
+        SPI_GETUIEFFECTS, SPI_GETCLIENTAREAANIMATION, SPI_GETMENUANIMATION,
+        SPI_GETCOMBOBOXANIMATION, SPI_GETTOOLTIPANIMATION
+    }};
+    for (std::size_t i = 0; i < getActions.size(); ++i) {
+        BOOL value = FALSE;
+        if (!SystemParametersInfoW(getActions[i], 0, &value, 0)) return false;
+        const std::wstring key = L"Animation" + std::to_wstring(i);
+        const std::wstring text = value ? L"1" : L"0";
+        if (!WritePrivateProfileStringW(L"Restore", key.c_str(), text.c_str(), path.c_str()))
+            return false;
+    }
+    return WritePrivateProfileStringW(L"Restore", L"AnimationsValid", L"1", path.c_str()) != FALSE;
+}
+
+DWORD ActivatePowerPlan(const GUID& plan) {
+    if (!SavePowerPlanBackup()) return ERROR_WRITE_FAULT;
+    return PowerSetActiveScheme(nullptr, &plan);
+}
+
+bool RestoreOriginalPowerPlan() {
+    const std::wstring path = SettingsBackupPath();
+    if (path.empty() ||
+        GetPrivateProfileIntW(L"Restore", L"PowerPlanValid", 0, path.c_str()) != 1)
+        return false;
+    wchar_t guidText[64]{};
+    GetPrivateProfileStringW(L"Restore", L"PowerPlanGuid", L"", guidText,
+                             static_cast<DWORD>(std::size(guidText)), path.c_str());
+    GUID original{};
+    if (guidText[0] == L'\0' || FAILED(CLSIDFromString(guidText, &original))) return false;
+    if (PowerSetActiveScheme(nullptr, &original) != ERROR_SUCCESS) return false;
+    WritePrivateProfileStringW(L"Restore", L"PowerPlanValid", L"0", path.c_str());
+    return true;
+}
+
+bool RestoreOriginalAnimations() {
+    const std::wstring path = SettingsBackupPath();
+    if (path.empty() ||
+        GetPrivateProfileIntW(L"Restore", L"AnimationsValid", 0, path.c_str()) != 1)
+        return false;
+
+    const std::array<UINT, 5> setActions{{
+        SPI_SETUIEFFECTS, SPI_SETCLIENTAREAANIMATION, SPI_SETMENUANIMATION,
+        SPI_SETCOMBOBOXANIMATION, SPI_SETTOOLTIPANIMATION
+    }};
+    bool success = true;
+    for (std::size_t i = 0; i < setActions.size(); ++i) {
+        const std::wstring key = L"Animation" + std::to_wstring(i);
+        const int saved = GetPrivateProfileIntW(L"Restore", key.c_str(), -1, path.c_str());
+        if (saved != 0 && saved != 1) {
+            success = false;
+            continue;
+        }
+        BOOL value = saved ? TRUE : FALSE;
+        if (!SystemParametersInfoW(setActions[i], 0, &value,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)) success = false;
+    }
+    if (success)
+        WritePrivateProfileStringW(L"Restore", L"AnimationsValid", L"0", path.c_str());
+    return success;
+}
+
 bool SetUiAnimations(bool enabled) {
+    if (!SaveAnimationBackup()) return false;
     BOOL state = enabled ? TRUE : FALSE;
     constexpr UINT flags = SPIF_UPDATEINIFILE | SPIF_SENDCHANGE;
     const std::array<UINT, 5> actions{{
@@ -546,7 +866,7 @@ void ApplyGamingProfile() {
         L"It will NOT kill apps, disable services, change drivers, edit the registry, or modify networking.\n"
         L"High Performance can increase heat, fan noise and battery drain.\n\nContinue?")) return;
 
-    const DWORD powerResult = PowerSetActiveScheme(nullptr, &kHighPerformancePlan);
+    const DWORD powerResult = ActivatePowerPlan(kHighPerformancePlan);
     const bool uiResult = SetUiAnimations(false);
     std::wstring message;
     if (powerResult == ERROR_SUCCESS) {
@@ -650,6 +970,7 @@ void DisableMouseAcceleration() {
                               SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)) {
         MessageBoxW(g_window, L"Mouse acceleration is now disabled. Use Restore original mouse settings to revert.",
                     L"Mouse setting applied", MB_OK | MB_ICONINFORMATION);
+        UpdateRestoreCenterSummary();
     } else {
         MessageBoxW(g_window, L"Windows could not change the mouse acceleration setting.",
                     L"Mouse setting unchanged", MB_OK | MB_ICONWARNING);
@@ -673,6 +994,7 @@ void RestoreMouseSettings() {
         WritePrivateProfileStringW(L"Mouse", L"BackupValid", nullptr, path.c_str());
         MessageBoxW(g_window, L"Your saved mouse pointer settings have been restored.",
                     L"Mouse settings restored", MB_OK | MB_ICONINFORMATION);
+        UpdateRestoreCenterSummary();
     } else {
         MessageBoxW(g_window, L"Windows could not restore the saved pointer settings.",
                     L"Restore failed", MB_OK | MB_ICONWARNING);
@@ -680,8 +1002,31 @@ void RestoreMouseSettings() {
 }
 
 
+void UpdateRestoreCenterSummary() {
+    const std::wstring settingsPath = SettingsBackupPath();
+    const bool powerAvailable = !settingsPath.empty() &&
+        GetPrivateProfileIntW(L"Restore", L"PowerPlanValid", 0, settingsPath.c_str()) == 1;
+    const bool animationsAvailable = !settingsPath.empty() &&
+        GetPrivateProfileIntW(L"Restore", L"AnimationsValid", 0, settingsPath.c_str()) == 1;
+    const std::wstring mousePath = MouseBackupPath();
+    const bool mouseAvailable = !mousePath.empty() &&
+        GetPrivateProfileIntW(L"Mouse", L"BackupValid", 0, mousePath.c_str()) == 1;
+
+    if (g_restoreSummary) {
+        std::wstring message =
+            L"Original power plan backup: " + std::wstring(powerAvailable ? L"Available" : L"Not created") + L"\n" +
+            L"Original Windows visual effects backup: " +
+                std::wstring(animationsAvailable ? L"Available" : L"Not created") + L"\n" +
+            L"Original mouse settings backup: " +
+                std::wstring(mouseAvailable ? L"Available" : L"Not created") + L"\n\n" +
+            L"Backups are stored locally under %LOCALAPPDATA%\\PCOptimiser. "
+            L"Restore actions are enabled only when a saved original value exists.";
+        SetWindowTextW(g_restoreSummary, message.c_str());
+    }
+}
+
 void SetPowerPlan(const GUID& plan, const wchar_t* name) {
-    const DWORD result = PowerSetActiveScheme(nullptr, &plan);
+    const DWORD result = ActivatePowerPlan(plan);
     if (result == ERROR_SUCCESS) {
         std::wstring message = L"Windows switched to the " + std::wstring(name) +
             L" power plan.";
@@ -715,6 +1060,8 @@ void CreateInterface() {
     AddLabel(Page::Dashboard,
         L"Safety first: no network adapter tweaks, registry cleaners, service disabling or forced process kills.",
         250, 472, 680, 46, g_smallFont, true);
+    g_systemInfo = AddLabel(Page::Dashboard, L"Loading hardware and Windows details...",
+        250, 548, 700, 92, g_smallFont, true);
 
     // Gaming
     AddLabel(Page::Gaming, L"Gaming", 250, 96, 600, 42, g_titleFont);
@@ -797,20 +1144,52 @@ void CreateInterface() {
         250, 524, 680, 38, g_smallFont, true);
     AddButton(Page::Advanced, ID_MOUSE_ACCEL_OFF, L"Disable acceleration", 250, 573, 220, 46);
     AddButton(Page::Advanced, ID_MOUSE_ACCEL_RESTORE, L"Restore saved mouse settings", 490, 573, 270, 46);
+
+    // Startup Analyzer — read-only inspection of common Windows locations.
+    AddLabel(Page::Startup, L"Startup analyzer", 250, 96, 600, 42, g_titleFont);
+    AddLabel(Page::Startup,
+        L"Inspects common per-user and all-user Run keys plus Startup folders. Nothing is disabled or changed.",
+        250, 139, 700, 44, g_smallFont, true);
+    g_startupSummary = AddLabel(Page::Startup, L"Scanning startup locations...",
+        250, 195, 700, 30, g_bodyFont, true);
+    for (std::size_t i = 0; i < g_startupRows.size(); ++i) {
+        g_startupRows[i] = AddLabel(Page::Startup, L"", 255,
+            236 + static_cast<int>(i) * 42, 700, 38, g_smallFont);
+    }
+    AddButton(Page::Startup, ID_REFRESH_STARTUP, L"Rescan startup locations", 250, 585, 270, 46);
+    AddLabel(Page::Startup,
+        L"Recommendations are informational only. This build does not disable startup items or edit the registry.",
+        250, 642, 700, 34, g_smallFont, true);
+
+    // Restore Center.
+    AddLabel(Page::Restore, L"Restore center", 250, 96, 600, 42, g_titleFont);
+    AddLabel(Page::Restore,
+        L"Original settings are backed up before supported tweaks are applied.",
+        250, 139, 700, 34, g_smallFont, true);
+    g_restoreSummary = AddLabel(Page::Restore, L"Checking local backups...",
+        250, 205, 700, 120, g_bodyFont);
+    AddButton(Page::Restore, ID_RESTORE_POWER, L"Restore previous power plan", 250, 360, 280, 48);
+    AddButton(Page::Restore, ID_RESTORE_ORIGINAL_EFFECTS, L"Restore previous visual effects", 550, 360, 300, 48);
+    AddButton(Page::Restore, ID_MOUSE_ACCEL_RESTORE, L"Restore saved mouse settings", 250, 430, 280, 48);
+    AddLabel(Page::Restore,
+        L"Each restore action asks for confirmation. A backup is marked restored only after Windows accepts the operation.",
+        250, 510, 700, 54, g_smallFont, true);
 }
 
 void DrawOwnerButton(const DRAWITEMSTRUCT* item) {
     if (!item || item->CtlType != ODT_BUTTON) return;
 
     const int id = static_cast<int>(item->CtlID);
-    const bool nav = id >= ID_NAV_DASH && id <= ID_NAV_ADVANCED;
+    const bool nav = id >= ID_NAV_DASH && id <= ID_NAV_RESTORE;
     const bool activeNav =
         (id == ID_NAV_DASH && g_page == Page::Dashboard) ||
         (id == ID_NAV_GAMING && g_page == Page::Gaming) ||
         (id == ID_NAV_CLEANUP && g_page == Page::Cleanup) ||
         (id == ID_NAV_MONITOR && g_page == Page::Monitor) ||
         (id == ID_NAV_STORAGE && g_page == Page::Storage) ||
-        (id == ID_NAV_ADVANCED && g_page == Page::Advanced);
+        (id == ID_NAV_ADVANCED && g_page == Page::Advanced) ||
+        (id == ID_NAV_STARTUP && g_page == Page::Startup) ||
+        (id == ID_NAV_RESTORE && g_page == Page::Restore);
     const bool primary = id == ID_CLEAN || id == ID_SCAN ||
                          id == ID_HIGH_PERFORMANCE || id == ID_GAME_PROFILE ||
                          id == ID_REDUCE_ANIMATIONS || id == ID_EMPTY_RECYCLE;
@@ -820,6 +1199,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* item) {
     if (nav) fill = activeNav ? RGB(45, 91, 145) : RGB(27, 32, 42);
     else if (primary) fill = RGB(42, 105, 165);
     if (pressed) fill = RGB(31, 77, 121);
+    else if ((item->itemState & ODS_HOTLIGHT) != 0) fill = RGB(51, 63, 82);
 
     HBRUSH brush = CreateSolidBrush(fill);
     HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(item->hDC, brush));
@@ -928,6 +1308,32 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 DeleteObject(cardBrush);
                 FrameRect(dc, &card, lineBrush);
             }
+            auto drawGraph = [dc](RECT area, const std::array<int, 60>& samples, COLORREF color) {
+                HPEN gridPen = CreatePen(PS_SOLID, 1, RGB(49, 57, 71));
+                HGDIOBJ oldGrid = SelectObject(dc, gridPen);
+                MoveToEx(dc, area.left, area.top + (area.bottom - area.top) / 2, nullptr);
+                LineTo(dc, area.right, area.top + (area.bottom - area.top) / 2);
+                SelectObject(dc, oldGrid);
+                DeleteObject(gridPen);
+                if (g_sampleCount < 2) return;
+
+                POINT points[60]{};
+                const std::size_t first = (g_sampleIndex + samples.size() - g_sampleCount) % samples.size();
+                for (std::size_t i = 0; i < g_sampleCount; ++i) {
+                    const int value = (std::clamp)(samples[(first + i) % samples.size()], 0, 100);
+                    points[i].x = area.left + static_cast<LONG>(
+                        i * static_cast<std::size_t>(area.right - area.left - 1) / (g_sampleCount - 1));
+                    points[i].y = area.bottom - 1 - static_cast<LONG>(
+                        value * (area.bottom - area.top - 2) / 100);
+                }
+                HPEN graphPen = CreatePen(PS_SOLID, 2, color);
+                HGDIOBJ oldGraph = SelectObject(dc, graphPen);
+                Polyline(dc, points, static_cast<int>(g_sampleCount));
+                SelectObject(dc, oldGraph);
+                DeleteObject(graphPen);
+            };
+            drawGraph(RECT{270, 278, 445, 296}, g_cpuSamples, RGB(77, 166, 235));
+            drawGraph(RECT{495, 278, 670, 296}, g_memorySamples, RGB(92, 195, 157));
         }
         DeleteObject(lineBrush);
         EndPaint(window, &paint);
@@ -963,6 +1369,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case ID_NAV_MONITOR: ShowPage(Page::Monitor); break;
         case ID_NAV_STORAGE: ShowPage(Page::Storage); break;
         case ID_NAV_ADVANCED: ShowPage(Page::Advanced); break;
+        case ID_NAV_STARTUP: ShowPage(Page::Startup); break;
+        case ID_NAV_RESTORE: ShowPage(Page::Restore); break;
         case ID_REDUCE_ANIMATIONS:
             ApplyAnimations(false);
             break;
@@ -1012,6 +1420,35 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             break;
         case ID_REFRESH_STORAGE:
             UpdateDriveOverview();
+            break;
+        case ID_REFRESH_STARTUP:
+            UpdateStartupOverview();
+            break;
+        case ID_RESTORE_POWER:
+            if (ConfirmChange(L"Restore previous power plan",
+                L"This restores the power plan that was active before PC Optimiser first changed it.\n\nContinue?")) {
+                if (RestoreOriginalPowerPlan()) {
+                    MessageBoxW(g_window, L"The previous power plan was restored.", L"Restore complete",
+                        MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(g_window, L"No valid saved power-plan backup was found or Windows rejected the restore.",
+                        L"Restore unavailable", MB_OK | MB_ICONWARNING);
+                }
+                UpdateRestoreCenterSummary();
+            }
+            break;
+        case ID_RESTORE_ORIGINAL_EFFECTS:
+            if (ConfirmChange(L"Restore previous Windows visual effects",
+                L"This restores the five Windows animation and interface-effect values backed up before PC Optimiser changed them.\n\nContinue?")) {
+                if (RestoreOriginalAnimations()) {
+                    MessageBoxW(g_window, L"The saved Windows visual-effect settings were restored.",
+                        L"Restore complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(g_window, L"No valid visual-effect backup was found or Windows rejected at least one setting.",
+                        L"Restore unavailable", MB_OK | MB_ICONWARNING);
+                }
+                UpdateRestoreCenterSummary();
+            }
             break;
         }
         return 0;
