@@ -21,3 +21,8 @@
 - Dashboard graphs are session-only and are not saved between launches.
 - GPU utilization and per-game FPS are not measured.
 - Build and packaging CI verifies compilation and the 40 MB package limit; it does not replace testing on physical Windows 10/11 hardware.
+
+## Build verification
+- GitHub Actions Windows x64 build and portable-package staging completed successfully on the corrected v0.4.0 source (run 23).
+- The combined uploaded workflow artifact was 258,615 bytes. CI enforces that the standalone executable and portable ZIP are each below 40 MB.
+- This CI result confirms compilation and packaging; it does not replace testing on physical Windows 10/11 hardware.
