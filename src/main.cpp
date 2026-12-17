@@ -1,0 +1,687 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#include <powrprof.h>
+#include <filesystem>
+#include <vector>
+#include <string>
+#include <array>
+#include <algorithm>
+#include <iterator>
+#include <chrono>
+#include <cstdint>
+#include <cwchar>
+#include <system_error>
+
+#pragma comment(lib, "PowrProf.lib")
+#pragma comment(lib, "Shell32.lib")
+
+namespace fs = std::filesystem;
+using Clock = std::chrono::system_clock;
+
+namespace {
+constexpr wchar_t kClassName[] = L"PCOptimiserMainWindow";
+constexpr int ID_NAV_DASH = 100;
+constexpr int ID_NAV_GAMING = 101;
+constexpr int ID_NAV_CLEANUP = 102;
+constexpr int ID_NAV_ADVANCED = 103;
+constexpr int ID_STARTUP = 200;
+constexpr int ID_GAME_MODE = 201;
+constexpr int ID_GRAPHICS = 202;
+constexpr int ID_POWER_SETTINGS = 203;
+constexpr int ID_SCAN = 204;
+constexpr int ID_CLEAN = 205;
+constexpr int ID_HIGH_PERFORMANCE = 206;
+constexpr int ID_BALANCED = 207;
+constexpr UINT_PTR TIMER_STATS = 1;
+constexpr auto kFileAge = std::chrono::hours(24 * 7);
+
+enum class Page { Dashboard, Gaming, Cleanup, Advanced };
+
+struct TempFile {
+    fs::path path;
+    std::uintmax_t size = 0;
+};
+
+struct CleanupStats {
+    std::size_t files = 0;
+    std::uint64_t bytes = 0;
+};
+
+HINSTANCE g_instance = nullptr;
+HWND g_window = nullptr;
+Page g_page = Page::Dashboard;
+HBRUSH g_backgroundBrush = nullptr;
+HFONT g_titleFont = nullptr;
+HFONT g_headingFont = nullptr;
+HFONT g_bodyFont = nullptr;
+HFONT g_smallFont = nullptr;
+HFONT g_valueFont = nullptr;
+std::array<std::vector<HWND>, 4> g_pageControls;
+std::vector<HWND> g_mutedLabels;
+
+HWND g_cpuValue = nullptr;
+HWND g_memoryValue = nullptr;
+HWND g_diskValue = nullptr;
+HWND g_cleanupInfo = nullptr;
+HWND g_cleanupResult = nullptr;
+
+const GUID kBalancedPlan =
+    {0x381b4222, 0xf694, 0x41f0, {0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e}};
+const GUID kHighPerformancePlan =
+    {0x8c5e7fda, 0xe8bf, 0x4a96, {0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c}};
+
+int PageIndex(Page page) {
+    return static_cast<int>(page);
+}
+
+HFONT MakeFont(int height, int weight = FW_NORMAL) {
+    return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+HWND AddLabel(Page page, const wchar_t* text, int x, int y, int width, int height,
+              HFONT font, bool muted = false) {
+    HWND control = CreateWindowExW(0, L"STATIC", text,
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        x, y, width, height, g_window, nullptr, g_instance, nullptr);
+    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    g_pageControls[PageIndex(page)].push_back(control);
+    if (muted) g_mutedLabels.push_back(control);
+    return control;
+}
+
+HWND AddButton(Page page, int id, const wchar_t* text,
+               int x, int y, int width, int height) {
+    HWND control = CreateWindowExW(0, L"BUTTON", text,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        x, y, width, height, g_window,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        g_instance, nullptr);
+    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g_bodyFont), TRUE);
+    g_pageControls[PageIndex(page)].push_back(control);
+    return control;
+}
+
+void AddNavigationButtons() {
+    const int x = 24;
+    const std::array<std::pair<int, const wchar_t*>, 4> items{{
+        {ID_NAV_DASH, L"Overview"},
+        {ID_NAV_GAMING, L"Gaming"},
+        {ID_NAV_CLEANUP, L"Cleanup"},
+        {ID_NAV_ADVANCED, L"Advanced"}
+    }};
+    int y = 142;
+    for (const auto& item : items) {
+        HWND control = CreateWindowExW(0, L"BUTTON", item.second,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            x, y, 172, 42, g_window,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(item.first)),
+            g_instance, nullptr);
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g_smallFont), TRUE);
+        y += 52;
+    }
+}
+
+void ShowPage(Page page) {
+    g_page = page;
+    for (std::size_t i = 0; i < g_pageControls.size(); ++i) {
+        const bool visible = (i == static_cast<std::size_t>(PageIndex(page)));
+        for (HWND control : g_pageControls[i]) {
+            ShowWindow(control, visible ? SW_SHOW : SW_HIDE);
+        }
+    }
+    InvalidateRect(g_window, nullptr, TRUE);
+}
+
+std::wstring FormatBytes(std::uint64_t bytes) {
+    const wchar_t* units[] = {L"B", L"KB", L"MB", L"GB", L"TB"};
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit < 4) {
+        value /= 1024.0;
+        ++unit;
+    }
+    wchar_t buffer[64]{};
+    swprintf_s(buffer, L"%.1f %s", value, units[unit]);
+    return buffer;
+}
+
+std::uint64_t FileTimeValue(const FILETIME& value) {
+    ULARGE_INTEGER number{};
+    number.LowPart = value.dwLowDateTime;
+    number.HighPart = value.dwHighDateTime;
+    return number.QuadPart;
+}
+
+void UpdateSystemStats() {
+    static std::uint64_t previousIdle = 0;
+    static std::uint64_t previousKernel = 0;
+    static std::uint64_t previousUser = 0;
+
+    FILETIME idleTime{}, kernelTime{}, userTime{};
+    if (GetSystemTimes(&idleTime, &kernelTime, &userTime)) {
+        const auto idle = FileTimeValue(idleTime);
+        const auto kernel = FileTimeValue(kernelTime);
+        const auto user = FileTimeValue(userTime);
+        if (previousKernel != 0 && kernel >= previousKernel && user >= previousUser &&
+            idle >= previousIdle) {
+            const auto totalDelta = (kernel - previousKernel) + (user - previousUser);
+            const auto idleDelta = idle - previousIdle;
+            if (totalDelta > 0) {
+                const auto usage = 100.0 * static_cast<double>(totalDelta - idleDelta) /
+                                   static_cast<double>(totalDelta);
+                wchar_t value[32]{};
+                swprintf_s(value, L"%.0f%%", usage);
+                if (g_cpuValue) SetWindowTextW(g_cpuValue, value);
+            }
+        }
+        previousIdle = idle;
+        previousKernel = kernel;
+        previousUser = user;
+    }
+
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory) && g_memoryValue) {
+        wchar_t value[96]{};
+        swprintf_s(value, L"%lu%% used", memory.dwMemoryLoad);
+        SetWindowTextW(g_memoryValue, value);
+    }
+
+    if (g_diskValue) {
+        ULARGE_INTEGER available{}, total{}, freeTotal{};
+        if (GetDiskFreeSpaceExW(L"C:\\", &available, &total, &freeTotal)) {
+            std::wstring value = FormatBytes(available.QuadPart) + L" free";
+            SetWindowTextW(g_diskValue, value.c_str());
+        } else {
+            SetWindowTextW(g_diskValue, L"Unavailable");
+        }
+    }
+}
+
+bool GetTempRoot(fs::path& root) {
+    wchar_t buffer[MAX_PATH + 2]{};
+    const DWORD length = GetTempPathW(static_cast<DWORD>(std::size(buffer)), buffer);
+    if (length == 0 || length >= std::size(buffer)) return false;
+
+    std::error_code error;
+    root = fs::weakly_canonical(fs::path(buffer), error);
+    if (error || root.empty() || !fs::is_directory(root, error) || error) return false;
+    return true;
+}
+
+bool IsWithinTempRoot(const fs::path& root, const fs::path& file) {
+    std::error_code error;
+    const auto rootCanonical = fs::weakly_canonical(root, error);
+    if (error) return false;
+    const auto parentCanonical = fs::weakly_canonical(file.parent_path(), error);
+    if (error) return false;
+
+    auto rootText = rootCanonical.native();
+    const auto parentText = parentCanonical.native();
+    if (!rootText.empty() && rootText.back() != L'\\' && rootText.back() != L'/')
+        rootText.push_back(L'\\');
+
+    if (parentText.size() < rootText.size()) return false;
+    return _wcsnicmp(parentText.c_str(), rootText.c_str(), rootText.size()) == 0 ||
+           _wcsicmp(parentText.c_str(), rootCanonical.c_str()) == 0;
+}
+
+std::vector<TempFile> FindOldTempFiles(CleanupStats& stats) {
+    std::vector<TempFile> files;
+    stats = {};
+
+    fs::path root;
+    if (!GetTempRoot(root)) return files;
+
+    const auto cutoff = Clock::now() - kFileAge;
+    std::error_code error;
+    fs::recursive_directory_iterator iterator(
+        root, fs::directory_options::skip_permission_denied, error);
+    const fs::recursive_directory_iterator end;
+
+    while (iterator != end) {
+        if (error) {
+            error.clear();
+            iterator.increment(error);
+            continue;
+        }
+
+        const auto path = iterator->path();
+        const auto status = iterator->symlink_status(error);
+        if (error) {
+            error.clear();
+            iterator.increment(error);
+            continue;
+        }
+
+        if (fs::is_symlink(status)) {
+            iterator.disable_recursion_pending();
+            iterator.increment(error);
+            continue;
+        }
+
+        if (fs::is_regular_file(status) && IsWithinTempRoot(root, path)) {
+            const auto modified = fs::last_write_time(path, error);
+            if (!error) {
+                const auto systemModified =
+                    std::chrono::time_point_cast<Clock::duration>(
+                        modified - fs::file_time_type::clock::now() + Clock::now());
+                if (systemModified < cutoff) {
+                    const auto size = fs::file_size(path, error);
+                    if (!error) {
+                        files.push_back({path, size});
+                        ++stats.files;
+                        stats.bytes += size;
+                    }
+                }
+            }
+            error.clear();
+        }
+
+        iterator.increment(error);
+    }
+
+    return files;
+}
+
+void ScanTempFolder() {
+    CleanupStats stats{};
+    (void)FindOldTempFiles(stats);
+    if (g_cleanupInfo) {
+        std::wstring message = L"Files older than 7 days: " +
+            std::to_wstring(stats.files) + L"\nPotential space to reclaim: " +
+            FormatBytes(stats.bytes);
+        SetWindowTextW(g_cleanupInfo, message.c_str());
+    }
+    if (g_cleanupResult) {
+        SetWindowTextW(g_cleanupResult, L"Scan complete. Nothing is deleted until you confirm.");
+    }
+}
+
+void CleanTempFolder() {
+    CleanupStats stats{};
+    const auto files = FindOldTempFiles(stats);
+
+    if (files.empty()) {
+        MessageBoxW(g_window,
+            L"No eligible files were found in your user TEMP folder.\n\n"
+            L"Only files older than 7 days are considered.",
+            L"Safe cleanup", MB_OK | MB_ICONINFORMATION);
+        ScanTempFolder();
+        return;
+    }
+
+    std::wstring prompt =
+        L"PC Optimiser found " + std::to_wstring(stats.files) +
+        L" file(s), totalling about " + FormatBytes(stats.bytes) + L".\n\n"
+        L"Delete only these files from your user TEMP folder?\n"
+        L"Files in use, newer files, folders and symbolic links are skipped.\n\n"
+        L"This cannot be undone.";
+    if (MessageBoxW(g_window, prompt.c_str(), L"Confirm safe cleanup",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+
+    fs::path root;
+    if (!GetTempRoot(root)) {
+        MessageBoxW(g_window, L"Could not safely resolve your TEMP folder.",
+                    L"Cleanup cancelled", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    std::size_t removed = 0;
+    std::uint64_t reclaimed = 0;
+    const auto cutoff = Clock::now() - kFileAge;
+
+    for (const auto& item : files) {
+        std::error_code error;
+        const auto status = fs::symlink_status(item.path, error);
+        if (error || !fs::is_regular_file(status) || fs::is_symlink(status) ||
+            !IsWithinTempRoot(root, item.path)) {
+            continue;
+        }
+
+        const auto modified = fs::last_write_time(item.path, error);
+        if (error) continue;
+        const auto systemModified =
+            std::chrono::time_point_cast<Clock::duration>(
+                modified - fs::file_time_type::clock::now() + Clock::now());
+        if (systemModified >= cutoff) continue;
+
+        const auto currentSize = fs::file_size(item.path, error);
+        if (error) continue;
+        if (fs::remove(item.path, error) && !error) {
+            ++removed;
+            reclaimed += currentSize;
+        }
+    }
+
+    std::wstring result = L"Removed " + std::to_wstring(removed) +
+        L" file(s). Reclaimed approximately " + FormatBytes(reclaimed) +
+        L". Locked or inaccessible files were skipped.";
+    if (g_cleanupResult) SetWindowTextW(g_cleanupResult, result.c_str());
+
+    MessageBoxW(g_window, result.c_str(), L"Cleanup finished",
+                MB_OK | MB_ICONINFORMATION);
+    ScanTempFolder();
+}
+
+void OpenSettings(const wchar_t* uri) {
+    const auto result = reinterpret_cast<INT_PTR>(
+        ShellExecuteW(g_window, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL));
+    if (result <= 32) {
+        MessageBoxW(g_window,
+            L"Windows could not open this Settings page. You can open it manually "
+            L"from the Windows Settings app.",
+            L"Settings unavailable", MB_OK | MB_ICONWARNING);
+    }
+}
+
+void SetPowerPlan(const GUID& plan, const wchar_t* name) {
+    const DWORD result = PowerSetActiveScheme(nullptr, &plan);
+    if (result == ERROR_SUCCESS) {
+        std::wstring message = L"Windows switched to the " + std::wstring(name) +
+            L" power plan.";
+        MessageBoxW(g_window, message.c_str(), L"Power plan updated",
+                    MB_OK | MB_ICONINFORMATION);
+    } else {
+        wchar_t details[160]{};
+        swprintf_s(details, L"Windows could not activate this plan (error %lu).\n"
+                             L"The plan may not be available on this device.",
+                   result);
+        MessageBoxW(g_window, details, L"Power plan unchanged",
+                    MB_OK | MB_ICONWARNING);
+    }
+}
+
+void CreateInterface() {
+    // Dashboard
+    AddLabel(Page::Dashboard, L"Overview", 250, 96, 600, 42, g_titleFont);
+    AddLabel(Page::Dashboard, L"Live system readings. Values are informational, not benchmark scores.",
+             250, 139, 650, 28, g_smallFont, true);
+    AddLabel(Page::Dashboard, L"CPU activity", 270, 194, 180, 26, g_bodyFont, true);
+    g_cpuValue = AddLabel(Page::Dashboard, L"—", 270, 228, 185, 48, g_valueFont);
+    AddLabel(Page::Dashboard, L"Memory", 495, 194, 180, 26, g_bodyFont, true);
+    g_memoryValue = AddLabel(Page::Dashboard, L"—", 495, 228, 205, 48, g_valueFont);
+    AddLabel(Page::Dashboard, L"System drive (C:)", 720, 194, 190, 26, g_bodyFont, true);
+    g_diskValue = AddLabel(Page::Dashboard, L"—", 720, 228, 200, 48, g_valueFont);
+    AddLabel(Page::Dashboard, L"Quick actions", 250, 330, 400, 34, g_headingFont);
+    AddButton(Page::Dashboard, ID_STARTUP, L"Startup apps", 250, 386, 190, 48);
+    AddButton(Page::Dashboard, ID_GAME_MODE, L"Game Mode", 458, 386, 190, 48);
+    AddButton(Page::Dashboard, ID_CLEAN, L"Safe cleanup", 666, 386, 190, 48);
+    AddLabel(Page::Dashboard,
+        L"Safety first: no network adapter tweaks, registry cleaners, service disabling or forced process kills.",
+        250, 472, 680, 46, g_smallFont, true);
+
+    // Gaming
+    AddLabel(Page::Gaming, L"Gaming", 250, 96, 600, 42, g_titleFont);
+    AddLabel(Page::Gaming, L"Use Windows' supported controls instead of applying mystery FPS tweaks.",
+             250, 139, 650, 30, g_smallFont, true);
+    AddLabel(Page::Gaming, L"Game Mode", 250, 213, 220, 30, g_headingFont);
+    AddLabel(Page::Gaming, L"Open Windows Game Mode settings. Game Mode can help Windows prioritize your game.",
+             250, 251, 620, 42, g_bodyFont, true);
+    AddButton(Page::Gaming, ID_GAME_MODE, L"Open Game Mode settings", 250, 306, 250, 48);
+    AddLabel(Page::Gaming, L"Graphics preferences", 250, 392, 260, 30, g_headingFont);
+    AddLabel(Page::Gaming, L"Choose a preferred GPU per game in Windows Graphics settings, when supported.",
+             250, 430, 650, 42, g_bodyFont, true);
+    AddButton(Page::Gaming, ID_GRAPHICS, L"Open Graphics settings", 250, 485, 250, 48);
+    AddButton(Page::Gaming, ID_POWER_SETTINGS, L"Power settings", 520, 485, 210, 48);
+
+    // Cleanup
+    AddLabel(Page::Cleanup, L"Safe cleanup", 250, 96, 600, 42, g_titleFont);
+    AddLabel(Page::Cleanup, L"Scans only your Windows user TEMP folder. It does not touch browser profiles or system folders.",
+             250, 139, 680, 44, g_smallFont, true);
+    g_cleanupInfo = AddLabel(Page::Cleanup,
+        L"Run a scan to estimate how much old temporary data can be removed.",
+        250, 227, 680, 58, g_headingFont);
+    AddButton(Page::Cleanup, ID_SCAN, L"Scan temporary files", 250, 322, 220, 48);
+    AddButton(Page::Cleanup, ID_CLEAN, L"Review and clean", 490, 322, 220, 48);
+    g_cleanupResult = AddLabel(Page::Cleanup,
+        L"Only files older than 7 days are eligible. You must confirm before deletion.",
+        250, 404, 680, 60, g_bodyFont, true);
+    AddLabel(Page::Cleanup,
+        L"Locked files, folders, symbolic links and files newer than 7 days are skipped.",
+        250, 490, 680, 42, g_smallFont, true);
+
+    // Advanced
+    AddLabel(Page::Advanced, L"Advanced", 250, 96, 600, 42, g_titleFont);
+    AddLabel(Page::Advanced, L"Power plan controls", 250, 169, 400, 34, g_headingFont);
+    AddLabel(Page::Advanced,
+        L"WARNING: High Performance may increase heat, fan noise and battery drain. "
+        L"Use it only when appropriate; availability depends on your PC.",
+        250, 211, 680, 62, g_bodyFont, true);
+    AddButton(Page::Advanced, ID_HIGH_PERFORMANCE, L"Enable High Performance", 250, 300, 250, 48);
+    AddButton(Page::Advanced, ID_BALANCED, L"Restore Balanced", 520, 300, 220, 48);
+    AddButton(Page::Advanced, ID_POWER_SETTINGS, L"Open power settings", 250, 374, 250, 48);
+    AddLabel(Page::Advanced,
+        L"These controls use built-in Windows power plans. No registry values, services, "
+        L"network settings, startup entries or security settings are modified.",
+        250, 464, 680, 64, g_smallFont, true);
+}
+
+void DrawOwnerButton(const DRAWITEMSTRUCT* item) {
+    if (!item || item->CtlType != ODT_BUTTON) return;
+
+    const int id = static_cast<int>(item->CtlID);
+    const bool nav = id >= ID_NAV_DASH && id <= ID_NAV_ADVANCED;
+    const bool activeNav =
+        (id == ID_NAV_DASH && g_page == Page::Dashboard) ||
+        (id == ID_NAV_GAMING && g_page == Page::Gaming) ||
+        (id == ID_NAV_CLEANUP && g_page == Page::Cleanup) ||
+        (id == ID_NAV_ADVANCED && g_page == Page::Advanced);
+    const bool primary = id == ID_CLEAN || id == ID_SCAN ||
+                         id == ID_HIGH_PERFORMANCE || id == ID_GAME_MODE;
+    const bool pressed = (item->itemState & ODS_SELECTED) != 0;
+
+    COLORREF fill = RGB(37, 43, 54);
+    if (nav) fill = activeNav ? RGB(45, 91, 145) : RGB(27, 32, 42);
+    else if (primary) fill = RGB(42, 105, 165);
+    if (pressed) fill = RGB(31, 77, 121);
+
+    HBRUSH brush = CreateSolidBrush(fill);
+    HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(item->hDC, brush));
+    HPEN pen = CreatePen(PS_SOLID, 1, fill);
+    HPEN oldPen = static_cast<HPEN>(SelectObject(item->hDC, pen));
+    const RECT rect = item->rcItem;
+    RoundRect(item->hDC, rect.left, rect.top, rect.right, rect.bottom, 12, 12);
+    SelectObject(item->hDC, oldBrush);
+    SelectObject(item->hDC, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+
+    wchar_t text[128]{};
+    GetWindowTextW(item->hwndItem, text, static_cast<int>(std::size(text)));
+    SetBkMode(item->hDC, TRANSPARENT);
+    SetTextColor(item->hDC, RGB(241, 244, 249));
+    HGDIOBJ oldFont = SelectObject(item->hDC, nav ? g_smallFont : g_bodyFont);
+    RECT textRect = rect;
+    DrawTextW(item->hDC, text, -1, &textRect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(item->hDC, oldFont);
+
+    if ((item->itemState & ODS_FOCUS) != 0) {
+        RECT focus = rect;
+        InflateRect(&focus, -5, -5);
+        DrawFocusRect(item->hDC, &focus);
+    }
+}
+
+LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE:
+        g_window = window;
+        g_backgroundBrush = CreateSolidBrush(RGB(19, 23, 31));
+        g_titleFont = MakeFont(30, FW_SEMIBOLD);
+        g_headingFont = MakeFont(21, FW_SEMIBOLD);
+        g_bodyFont = MakeFont(16, FW_NORMAL);
+        g_smallFont = MakeFont(14, FW_NORMAL);
+        g_valueFont = MakeFont(28, FW_SEMIBOLD);
+        AddNavigationButtons();
+        CreateInterface();
+        ShowPage(Page::Dashboard);
+        SetTimer(window, TIMER_STATS, 1000, nullptr);
+        UpdateSystemStats();
+        return 0;
+
+    case WM_GETMINMAXINFO: {
+        auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+        info->ptMinTrackSize.x = 950;
+        info->ptMinTrackSize.y = 680;
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        RECT client{};
+        GetClientRect(window, &client);
+        HBRUSH background = CreateSolidBrush(RGB(19, 23, 31));
+        FillRect(dc, &client, background);
+        DeleteObject(background);
+
+        RECT sidebar{0, 0, 218, client.bottom};
+        HBRUSH sideBrush = CreateSolidBrush(RGB(15, 19, 26));
+        FillRect(dc, &sidebar, sideBrush);
+        DeleteObject(sideBrush);
+
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(239, 243, 249));
+        HGDIOBJ oldFont = SelectObject(dc, g_titleFont);
+        RECT brand{24, 32, 198, 76};
+        DrawTextW(dc, L"PC OPTIMISER", -1, &brand, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, oldFont);
+        SetTextColor(dc, RGB(130, 154, 181));
+        RECT subBrand{25, 78, 200, 104};
+        DrawTextW(dc, L"SAFE WINDOWS TOOLS", -1, &subBrand, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT separator{217, 0, 219, client.bottom};
+        HBRUSH lineBrush = CreateSolidBrush(RGB(39, 46, 58));
+        FillRect(dc, &separator, lineBrush);
+
+        RECT content{232, 78, client.right - 20, client.bottom - 20};
+        HBRUSH panelBrush = CreateSolidBrush(RGB(24, 29, 39));
+        HPEN panelPen = CreatePen(PS_SOLID, 1, RGB(39, 46, 58));
+        HGDIOBJ oldBrush = SelectObject(dc, panelBrush);
+        HGDIOBJ oldPen = SelectObject(dc, panelPen);
+        RoundRect(dc, content.left, content.top, content.right, content.bottom, 18, 18);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(panelBrush);
+        DeleteObject(panelPen);
+
+        if (g_page == Page::Dashboard) {
+            const int top = 178;
+            for (int x : {250, 475, 700}) {
+                RECT card{x, top, x + 205, top + 125};
+                HBRUSH cardBrush = CreateSolidBrush(RGB(31, 37, 49));
+                FillRect(dc, &card, cardBrush);
+                DeleteObject(cardBrush);
+                FrameRect(dc, &card, lineBrush);
+            }
+        }
+        DeleteObject(lineBrush);
+        EndPaint(window, &paint);
+        return 0;
+    }
+
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        HWND control = reinterpret_cast<HWND>(lParam);
+        SetBkMode(dc, TRANSPARENT);
+        const bool muted = std::find(g_mutedLabels.begin(), g_mutedLabels.end(), control)
+                           != g_mutedLabels.end();
+        SetTextColor(dc, muted ? RGB(157, 168, 185) : RGB(235, 239, 246));
+        return reinterpret_cast<LRESULT>(g_backgroundBrush);
+    }
+
+    case WM_DRAWITEM:
+        DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+        return TRUE;
+
+    case WM_TIMER:
+        if (wParam == TIMER_STATS) UpdateSystemStats();
+        return 0;
+
+    case WM_COMMAND: {
+        const int id = LOWORD(wParam);
+        switch (id) {
+        case ID_NAV_DASH: ShowPage(Page::Dashboard); break;
+        case ID_NAV_GAMING: ShowPage(Page::Gaming); break;
+        case ID_NAV_CLEANUP: ShowPage(Page::Cleanup); break;
+        case ID_NAV_ADVANCED: ShowPage(Page::Advanced); break;
+        case ID_STARTUP: OpenSettings(L"ms-settings:startupapps"); break;
+        case ID_GAME_MODE: OpenSettings(L"ms-settings:gaming-gamemode"); break;
+        case ID_GRAPHICS: OpenSettings(L"ms-settings:display-advancedgraphics"); break;
+        case ID_POWER_SETTINGS: OpenSettings(L"ms-settings:powersleep"); break;
+        case ID_SCAN: ScanTempFolder(); break;
+        case ID_CLEAN: CleanTempFolder(); break;
+        case ID_HIGH_PERFORMANCE:
+            if (MessageBoxW(window,
+                L"Advanced setting: this may increase heat, fan noise and battery drain.\n\n"
+                L"Continue only while plugged in and when your device supports this plan.",
+                L"High Performance warning", MB_OKCANCEL | MB_ICONWARNING) == IDOK) {
+                SetPowerPlan(kHighPerformancePlan, L"High Performance");
+            }
+            break;
+        case ID_BALANCED:
+            SetPowerPlan(kBalancedPlan, L"Balanced");
+            break;
+        }
+        return 0;
+    }
+
+    case WM_DESTROY:
+        KillTimer(window, TIMER_STATS);
+        for (HFONT font : {g_titleFont, g_headingFont, g_bodyFont, g_smallFont, g_valueFont})
+            if (font) DeleteObject(font);
+        if (g_backgroundBrush) DeleteObject(g_backgroundBrush);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+    g_instance = instance;
+
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.style = CS_HREDRAW | CS_VREDRAW;
+    windowClass.lpfnWndProc = WindowProc;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    windowClass.lpszClassName = kClassName;
+
+    if (!RegisterClassExW(&windowClass)) {
+        MessageBoxW(nullptr, L"Could not register the application window.",
+                    L"PC Optimiser", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    HWND window = CreateWindowExW(0, kClassName, L"PC Optimiser",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1080, 760,
+        nullptr, nullptr, instance, nullptr);
+    if (!window) {
+        MessageBoxW(nullptr, L"Could not create the application window.",
+                    L"PC Optimiser", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    ShowWindow(window, showCommand);
+    UpdateWindow(window);
+
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return static_cast<int>(message.wParam);
+}
