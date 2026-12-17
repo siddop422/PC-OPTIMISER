@@ -617,9 +617,9 @@ bool SaveMouseBackup(const int values[3], const std::wstring& path) {
 
 void DisableMouseAcceleration() {
     if (!ConfirmChange(L"Experimental mouse setting",
-        L"This disables Windows mouse pointer acceleration (Enhance pointer precision) for your user account.\\n\\n"
-        L"Mouse movement may feel different, and aim sensitivity may change. This does not change mouse DPI.\\n"
-        L"PC Optimiser saves your current Windows pointer settings so you can restore them.\\n\\nApply this setting?")) return;
+        L"This disables Windows mouse pointer acceleration (Enhance pointer precision) for your user account.\n\n"
+        L"Mouse movement may feel different, and aim sensitivity may change. This does not change mouse DPI.\n"
+        L"PC Optimiser saves your current Windows pointer settings so you can restore them.\n\nApply this setting?")) return;
 
     int current[3]{};
     if (!SystemParametersInfoW(SPI_GETMOUSE, 0, current, 0)) {
@@ -658,7 +658,7 @@ void DisableMouseAcceleration() {
 
 void RestoreMouseSettings() {
     if (!ConfirmChange(L"Restore mouse settings",
-        L"This restores the pointer thresholds and acceleration values PC Optimiser saved before disabling acceleration.\\n\\nContinue?")) return;
+        L"This restores the pointer thresholds and acceleration values PC Optimiser saved before disabling acceleration.\n\nContinue?")) return;
 
     int original[3]{};
     std::wstring path;
