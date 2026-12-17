@@ -863,7 +863,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         CreateInterface();
         ShowPage(Page::Dashboard);
         SetTimer(window, TIMER_STATS, 1000, nullptr);
-        SetTimer(window, TIMER_MONITOR, 5000, nullptr);
+        SetTimer(window, TIMER_MONITOR, 8000, nullptr);
         SetTimer(window, TIMER_STORAGE, 10000, nullptr);
         UpdateSystemStats();
         UpdateProcessMonitor();
@@ -950,8 +950,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 
     case WM_TIMER:
         if (wParam == TIMER_STATS) UpdateSystemStats();
-        else if (wParam == TIMER_MONITOR) UpdateProcessMonitor();
-        else if (wParam == TIMER_STORAGE) UpdateDriveOverview();
+        else if (wParam == TIMER_MONITOR && g_page == Page::Monitor) UpdateProcessMonitor();
+        else if (wParam == TIMER_STORAGE && g_page == Page::Storage) UpdateDriveOverview();
         return 0;
 
     case WM_COMMAND: {
