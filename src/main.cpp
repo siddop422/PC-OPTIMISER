@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <powrprof.h>
 #include <filesystem>
 #include <vector>
@@ -25,14 +26,15 @@ constexpr int ID_NAV_DASH = 100;
 constexpr int ID_NAV_GAMING = 101;
 constexpr int ID_NAV_CLEANUP = 102;
 constexpr int ID_NAV_ADVANCED = 103;
-constexpr int ID_STARTUP = 200;
-constexpr int ID_GAME_MODE = 201;
-constexpr int ID_GRAPHICS = 202;
-constexpr int ID_POWER_SETTINGS = 203;
+constexpr int ID_REDUCE_ANIMATIONS = 200;
+constexpr int ID_GAME_PROFILE = 201;
 constexpr int ID_SCAN = 204;
 constexpr int ID_CLEAN = 205;
 constexpr int ID_HIGH_PERFORMANCE = 206;
 constexpr int ID_BALANCED = 207;
+constexpr int ID_RESTORE_ANIMATIONS = 208;
+constexpr int ID_POWER_SAVER = 209;
+constexpr int ID_EMPTY_RECYCLE = 210;
 constexpr UINT_PTR TIMER_STATS = 1;
 constexpr auto kFileAge = std::chrono::hours(24 * 7);
 
@@ -70,6 +72,8 @@ const GUID kBalancedPlan =
     {0x381b4222, 0xf694, 0x41f0, {0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e}};
 const GUID kHighPerformancePlan =
     {0x8c5e7fda, 0xe8bf, 0x4a96, {0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c}};
+const GUID kPowerSaverPlan =
+    {0xa1841308, 0x3541, 0x4fab, {0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a}};
 
 int PageIndex(Page page) {
     return static_cast<int>(page);
@@ -369,14 +373,88 @@ void CleanTempFolder() {
                 MB_OK | MB_ICONINFORMATION);
 }
 
-void OpenSettings(const wchar_t* uri) {
-    const auto result = reinterpret_cast<INT_PTR>(
-        ShellExecuteW(g_window, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL));
-    if (result <= 32) {
+bool ConfirmChange(const wchar_t* title, const wchar_t* message) {
+    return MessageBoxW(g_window, message, title,
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
+
+bool SetUiAnimations(bool enabled) {
+    BOOL state = enabled ? TRUE : FALSE;
+    constexpr UINT flags = SPIF_UPDATEINIFILE | SPIF_SENDCHANGE;
+    const std::array<UINT, 5> actions{{
+        SPI_SETUIEFFECTS,
+        SPI_SETCLIENTAREAANIMATION,
+        SPI_SETMENUANIMATION,
+        SPI_SETCOMBOBOXANIMATION,
+        SPI_SETTOOLTIPANIMATION
+    }};
+    bool success = true;
+    for (const UINT action : actions) {
+        if (!SystemParametersInfoW(action, 0, &state, flags)) success = false;
+    }
+    return success;
+}
+
+void ApplyAnimations(bool enabled) {
+    const wchar_t* action = enabled ? L"Restore Windows animations?" : L"Reduce Windows animations?";
+    const wchar_t* detail = enabled
+        ? L"This turns Windows UI effects and animations back on for your user account.\n\nContinue?"
+        : L"This turns off selected Windows UI animations and visual effects for your user account.\n\n"
+          L"It may make the desktop feel more responsive, but it does not guarantee higher game FPS.\n\nContinue?";
+    if (!ConfirmChange(action, detail)) return;
+
+    if (SetUiAnimations(enabled)) {
         MessageBoxW(g_window,
-            L"Windows could not open this Settings page. You can open it manually "
-            L"from the Windows Settings app.",
-            L"Settings unavailable", MB_OK | MB_ICONWARNING);
+            enabled ? L"Windows UI animations and effects were enabled." :
+                      L"Selected Windows UI animations and effects were disabled.",
+            L"PC Optimiser", MB_OK | MB_ICONINFORMATION);
+    } else {
+        MessageBoxW(g_window,
+            L"Windows accepted some animation settings but rejected at least one.\n"
+            L"Open Windows Settings to review your visual-effects preferences.",
+            L"Some settings could not be changed", MB_OK | MB_ICONWARNING);
+    }
+}
+
+void ApplyGamingProfile() {
+    if (!ConfirmChange(L"Apply Gaming Profile?",
+        L"This profile will:\n"
+        L"  • Switch to the built-in High Performance power plan, if available.\n"
+        L"  • Turn off selected Windows interface animations.\n\n"
+        L"It will NOT kill apps, disable services, change drivers, edit the registry, or modify networking.\n"
+        L"High Performance can increase heat, fan noise and battery drain.\n\nContinue?")) return;
+
+    const DWORD powerResult = PowerSetActiveScheme(nullptr, &kHighPerformancePlan);
+    const bool uiResult = SetUiAnimations(false);
+    std::wstring message;
+    if (powerResult == ERROR_SUCCESS) {
+        message += L"High Performance power plan: applied.\n";
+    } else {
+        message += L"High Performance power plan: unavailable or rejected by Windows (error ";
+        message += std::to_wstring(powerResult) + L").\n";
+    }
+    message += uiResult ? L"Windows UI animation reduction: applied." :
+                          L"Windows UI animation reduction: partly applied or unavailable.";
+    MessageBoxW(g_window, message.c_str(), L"Gaming Profile result",
+                MB_OK | (powerResult == ERROR_SUCCESS && uiResult ? MB_ICONINFORMATION : MB_ICONWARNING));
+}
+
+void EmptyRecycleBin() {
+    if (!ConfirmChange(L"Permanent deletion warning",
+        L"This permanently deletes every item currently in the Recycle Bin on all drives.\n\n"
+        L"Deleted files cannot be restored from the Recycle Bin.\n\n"
+        L"Make sure you do not need anything inside it. Continue?")) return;
+
+    const HRESULT result = SHEmptyRecycleBinW(g_window, nullptr,
+        SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+    if (SUCCEEDED(result)) {
+        MessageBoxW(g_window, L"The Recycle Bin was emptied.", L"Cleanup complete",
+                    MB_OK | MB_ICONINFORMATION);
+    } else {
+        wchar_t details[160]{};
+        swprintf_s(details, L"Windows could not empty the Recycle Bin (error 0x%08lX).",
+                   static_cast<unsigned long>(result));
+        MessageBoxW(g_window, details, L"Recycle Bin unchanged", MB_OK | MB_ICONWARNING);
     }
 }
 
@@ -409,8 +487,8 @@ void CreateInterface() {
     AddLabel(Page::Dashboard, L"System drive (C:)", 720, 194, 190, 26, g_bodyFont, true);
     g_diskValue = AddLabel(Page::Dashboard, L"—", 720, 228, 200, 48, g_valueFont);
     AddLabel(Page::Dashboard, L"Quick actions", 250, 330, 400, 34, g_headingFont);
-    AddButton(Page::Dashboard, ID_STARTUP, L"Startup apps", 250, 386, 190, 48);
-    AddButton(Page::Dashboard, ID_GAME_MODE, L"Game Mode", 458, 386, 190, 48);
+    AddButton(Page::Dashboard, ID_REDUCE_ANIMATIONS, L"Reduce animations", 250, 386, 190, 48);
+    AddButton(Page::Dashboard, ID_GAME_PROFILE, L"Gaming profile", 458, 386, 190, 48);
     AddButton(Page::Dashboard, ID_CLEAN, L"Safe cleanup", 666, 386, 190, 48);
     AddLabel(Page::Dashboard,
         L"Safety first: no network adapter tweaks, registry cleaners, service disabling or forced process kills.",
@@ -418,17 +496,18 @@ void CreateInterface() {
 
     // Gaming
     AddLabel(Page::Gaming, L"Gaming", 250, 96, 600, 42, g_titleFont);
-    AddLabel(Page::Gaming, L"Use Windows' supported controls instead of applying mystery FPS tweaks.",
-             250, 139, 650, 30, g_smallFont, true);
-    AddLabel(Page::Gaming, L"Game Mode", 250, 213, 220, 30, g_headingFont);
-    AddLabel(Page::Gaming, L"Open Windows Game Mode settings. Game Mode can help Windows prioritize your game.",
-             250, 251, 620, 42, g_bodyFont, true);
-    AddButton(Page::Gaming, ID_GAME_MODE, L"Open Game Mode settings", 250, 306, 250, 48);
-    AddLabel(Page::Gaming, L"Graphics preferences", 250, 392, 260, 30, g_headingFont);
-    AddLabel(Page::Gaming, L"Choose a preferred GPU per game in Windows Graphics settings, when supported.",
-             250, 430, 650, 42, g_bodyFont, true);
-    AddButton(Page::Gaming, ID_GRAPHICS, L"Open Graphics settings", 250, 485, 250, 48);
-    AddButton(Page::Gaming, ID_POWER_SETTINGS, L"Power settings", 520, 485, 210, 48);
+    AddLabel(Page::Gaming, L"Applyable gaming tweaks", 250, 195, 360, 32, g_headingFont);
+    AddLabel(Page::Gaming,
+        L"Gaming Profile combines the High Performance plan (when available) with fewer Windows UI animations.\n"
+        L"These are reversible Windows settings; they do not alter games, GPU drivers or network adapters.",
+        250, 235, 690, 60, g_bodyFont, true);
+    AddButton(Page::Gaming, ID_GAME_PROFILE, L"Apply Gaming Profile", 250, 320, 250, 48);
+    AddLabel(Page::Gaming, L"Desktop visual effects", 250, 410, 300, 30, g_headingFont);
+    AddButton(Page::Gaming, ID_REDUCE_ANIMATIONS, L"Reduce animations", 250, 454, 220, 48);
+    AddButton(Page::Gaming, ID_RESTORE_ANIMATIONS, L"Restore animations", 490, 454, 220, 48);
+    AddLabel(Page::Gaming,
+        L"Note: UI animation changes mainly affect desktop responsiveness, not 3D rendering FPS.",
+n        250, 525, 680, 42, g_smallFont, true);
 
     // Cleanup
     AddLabel(Page::Cleanup, L"Safe cleanup", 250, 96, 600, 42, g_titleFont);
@@ -439,12 +518,13 @@ void CreateInterface() {
         250, 227, 680, 58, g_headingFont);
     AddButton(Page::Cleanup, ID_SCAN, L"Scan temporary files", 250, 322, 220, 48);
     AddButton(Page::Cleanup, ID_CLEAN, L"Review and clean", 490, 322, 220, 48);
+    AddButton(Page::Cleanup, ID_EMPTY_RECYCLE, L"Empty Recycle Bin", 250, 397, 220, 48);
     g_cleanupResult = AddLabel(Page::Cleanup,
         L"Only files older than 7 days are eligible. You must confirm before deletion.",
-        250, 404, 680, 60, g_bodyFont, true);
+        250, 466, 680, 60, g_bodyFont, true);
     AddLabel(Page::Cleanup,
-        L"Locked files, folders, symbolic links and files newer than 7 days are skipped.",
-        250, 490, 680, 42, g_smallFont, true);
+        L"Recycle Bin emptying is permanent and has a separate warning. TEMP cleanup skips locked files.",
+        250, 535, 680, 42, g_smallFont, true);
 
     // Advanced
     AddLabel(Page::Advanced, L"Advanced", 250, 96, 600, 42, g_titleFont);
@@ -455,7 +535,7 @@ void CreateInterface() {
         250, 211, 680, 62, g_bodyFont, true);
     AddButton(Page::Advanced, ID_HIGH_PERFORMANCE, L"Enable High Performance", 250, 300, 250, 48);
     AddButton(Page::Advanced, ID_BALANCED, L"Restore Balanced", 520, 300, 220, 48);
-    AddButton(Page::Advanced, ID_POWER_SETTINGS, L"Open power settings", 250, 374, 250, 48);
+    AddButton(Page::Advanced, ID_POWER_SAVER, L"Enable Power Saver", 250, 374, 250, 48);
     AddLabel(Page::Advanced,
         L"These controls use built-in Windows power plans. No registry values, services, "
         L"network settings, startup entries or security settings are modified.",
@@ -473,7 +553,8 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* item) {
         (id == ID_NAV_CLEANUP && g_page == Page::Cleanup) ||
         (id == ID_NAV_ADVANCED && g_page == Page::Advanced);
     const bool primary = id == ID_CLEAN || id == ID_SCAN ||
-                         id == ID_HIGH_PERFORMANCE || id == ID_GAME_MODE;
+                         id == ID_HIGH_PERFORMANCE || id == ID_GAME_PROFILE ||
+                         id == ID_REDUCE_ANIMATIONS || id == ID_EMPTY_RECYCLE;
     const bool pressed = (item->itemState & ODS_SELECTED) != 0;
 
     COLORREF fill = RGB(37, 43, 54);
@@ -615,22 +696,43 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case ID_NAV_GAMING: ShowPage(Page::Gaming); break;
         case ID_NAV_CLEANUP: ShowPage(Page::Cleanup); break;
         case ID_NAV_ADVANCED: ShowPage(Page::Advanced); break;
-        case ID_STARTUP: OpenSettings(L"ms-settings:startupapps"); break;
-        case ID_GAME_MODE: OpenSettings(L"ms-settings:gaming-gamemode"); break;
-        case ID_GRAPHICS: OpenSettings(L"ms-settings:display-advancedgraphics"); break;
-        case ID_POWER_SETTINGS: OpenSettings(L"ms-settings:powersleep"); break;
-        case ID_SCAN: ScanTempFolder(); break;
-        case ID_CLEAN: CleanTempFolder(); break;
+        case ID_REDUCE_ANIMATIONS:
+            ApplyAnimations(false);
+            break;
+        case ID_RESTORE_ANIMATIONS:
+            ApplyAnimations(true);
+            break;
+        case ID_GAME_PROFILE:
+            ApplyGamingProfile();
+            break;
+        case ID_SCAN:
+            ScanTempFolder();
+            break;
+        case ID_CLEAN:
+            CleanTempFolder();
+            break;
+        case ID_EMPTY_RECYCLE:
+            EmptyRecycleBin();
+            break;
         case ID_HIGH_PERFORMANCE:
-            if (MessageBoxW(window,
-                L"Advanced setting: this may increase heat, fan noise and battery drain.\n\n"
-                L"Continue only while plugged in and when your device supports this plan.",
-                L"High Performance warning", MB_OKCANCEL | MB_ICONWARNING) == IDOK) {
+            if (ConfirmChange(L"Advanced power setting",
+                L"High Performance can increase heat, fan noise and battery drain.\n\n"
+                L"Use this only when appropriate, preferably while plugged in.\n\nApply it?")) {
                 SetPowerPlan(kHighPerformancePlan, L"High Performance");
             }
             break;
         case ID_BALANCED:
-            SetPowerPlan(kBalancedPlan, L"Balanced");
+            if (ConfirmChange(L"Restore Balanced power plan",
+                L"This switches Windows to its built-in Balanced power plan.\n\nContinue?")) {
+                SetPowerPlan(kBalancedPlan, L"Balanced");
+            }
+            break;
+        case ID_POWER_SAVER:
+            if (ConfirmChange(L"Enable Power Saver",
+                L"Power Saver can reduce performance to extend battery life.\n\n"
+                L"Do not use this profile when you want maximum gaming performance.\n\nContinue?")) {
+                SetPowerPlan(kPowerSaverPlan, L"Power Saver");
+            }
             break;
         }
         return 0;
